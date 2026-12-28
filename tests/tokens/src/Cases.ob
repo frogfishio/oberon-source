@@ -1,0 +1,185 @@
+(* Small texts, and the first thing the compiler says about each. A text stands
+   in the body of a module, see Wrapped. The places were seen in oberon 1.2.0:
+   Main compares them with the compiler again when it is asked to. *)
+MODULE Cases;
+IMPORT T := Source.Tokens, Text;
+
+CONST Anywhere* = -1;   (* The tokens are right, whatever the compiler says about the rest. *)
+
+TYPE Visitor* = PROCEDURE (text: BYTES; error, line, column: INTEGER);
+
+PROCEDURE Wrapped*(text: BYTES): BYTES;
+RETURN BYTES("MODULE M;\nVAR a: INTEGER; s: STRING; b: BOOLEAN;\nBEGIN "::bytes) + text + BYTES("\nEND M.\n"::bytes)
+END Wrapped;
+
+(* A number with this many nines before the point. *)
+PROCEDURE Nines(count: INTEGER; rest: STRING): BYTES;
+VAR s: STRING; i: INTEGER;
+BEGIN s := "b := "; FOR i := 1 TO count DO s := s + "9" END
+RETURN Text.Encode(s + rest + " > 0.0")
+END Nines;
+
+PROCEDURE Quotes(try: Visitor);
+BEGIN
+  try(BYTES("""
+s := ""
+"""::bytes), T.Ok, 0, 0);
+  try(BYTES("""
+s := "a\\"
+"""::bytes), T.BrokenString, 3, 12);
+  try(BYTES("s := \"a\\\\\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"é\"; $"::bytes), T.BadCharacter, 3, 17);
+  try(BYTES("s := \"abc"::bytes), T.BrokenString, 3, 12);
+  try(BYTES("s := \"a\\"::bytes), T.BrokenString, 3, 12);
+  try(BYTES("s := \"a\\q\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\x41\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"\\n\\r\\t\\0\\\\\\\"\\'\\u{1F600}\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\u{D800}b\""::bytes), T.BadScalar, 3, 14);
+  try(BYTES("s := \"a\\u{110000}\""::bytes), T.BadScalar, 3, 14);
+  try(BYTES("s := \"a\\u{10ffff}\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\u{12\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\u{1234567}\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\u{}\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\u12\""::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := 'x'"::bytes), T.BadCharacter, 3, 12)
+END Quotes;
+
+PROCEDURE Tags(try: Visitor);
+BEGIN
+  try(BYTES("s := \"a\\\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\\"\u{3A}:raw; s := \"b\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"C:\\\"\u{3A}:raw + \"\\\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\\"\u{3A}:raw(* \" *)"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\\"\u{3A}:raw\""::bytes), T.BrokenString, 3, 21);
+  try(BYTES("s := \"say \\\"\u{3A}:raw\\\" now\""::bytes), T.BadCharacter, 3, 24);
+  try(BYTES("s := \"\\\" :: b\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\\" ::raw"::bytes), T.BrokenString, 3, 12);
+  try(BYTES("s := \"C:\\\" + \"\\\"\u{3A}:raw"::bytes), T.BadCharacter, 3, 21);
+  try(BYTES("s := \"a\\q\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\\\\\\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"a\\q\"::utf8"::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\q\"::cstr"::bytes), T.BadEscape, 3, 14);
+  try(BYTES("s := \"a\\0b\"::cstr"::bytes), T.ZeroInC, 3, 14);
+  try(BYTES("s := \"a\\u{0}b\"::cstr"::bytes), T.ZeroInC, 3, 14);
+  (* The compiler refuses the tag or its place. The literal itself is right. *)
+  try(BYTES("s := \"a\\q\"::later"::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("s := \"a\\\"\u{3A}:rawx\""::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("s := \"a\"\u{3A}:raw::raw"::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("s := 41X::raw"::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("s := \"a\" ::raw"::bytes), T.Ok, Anywhere, 0)
+END Tags;
+
+PROCEDURE Blocks(try: Visitor);
+BEGIN
+  try(BYTES("s := \"\"\"\n  ab\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\r\n  ab\r\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\r  ab\r  \"\"\"; $"::bytes), T.BadCharacter, 5, 8);
+  try(BYTES("s := \"\"\"\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n\"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  ab\n \n\t\n\n  c\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n    ab\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  ab\n  \"\"\"; $"::bytes), T.BadCharacter, 5, 8);
+  try(BYTES("s := \"\"\"abc\"\"\""::bytes), T.BlockStart, 3, 12);
+  try(BYTES("s := \"\"\"  \n  abc\n  \"\"\""::bytes), T.BlockStart, 3, 12);
+  try(BYTES("s := \"\"\"\"\"\""::bytes), T.BlockStart, 3, 12);
+  try(BYTES("s := \"\"\"\n  ab  \"\"\""::bytes), T.BlockEnd, 4, 1);
+  try(BYTES("s := \"\"\"\n  a\"\"\"b\n  \"\"\""::bytes), T.BlockEnd, 4, 1);
+  try(BYTES("s := \"\"\"\n  ab\n c\n  \"\"\""::bytes), T.BlockIndent, 5, 1);
+  try(BYTES("s := \"\"\"\n  ab\n\tc\n  \"\"\""::bytes), T.BlockIndent, 5, 1);
+  try(BYTES("s := \"\"\"\n  ab\\q\n c\n  \"\"\""::bytes), T.BlockIndent, 5, 1);
+  try(BYTES("s := \"\"\"\n  ab\\q\n  \"\"\""::bytes), T.BadEscape, 4, 5);
+  try(BYTES("s := \"\"\"\n  abc\\\n  \"\"\""::bytes), T.BadEscape, 4, 6);
+  try(BYTES("s := \"\"\"\n  abc\\\n  \"\"\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  ab\"\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  ab\\\"\"\"\n  \"\"\""::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  ab\\\"\"\"\n  \"\"\"\u{3A}:raw"::bytes), T.BlockQuotes, 4, 6);
+  try(BYTES("s := \"\"\"\n  ab\\\"\"\"\n c\n  \"\"\"\u{3A}:raw"::bytes), T.BlockQuotes, 4, 6);
+  try(BYTES("s := \"\"\"\n  ab\n\\\"\"\"\u{3A}:raw"::bytes), T.BlockEnd, 5, 1);
+  try(BYTES("s := \"\"\"\n  a\\\"\u{3A}:raw b\n  \"\"\"\u{3A}:raw"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := \"\"\"\n  a\\\"\u{3A}:raw b\n  \"\"\"; $"::bytes), T.BadCharacter, 5, 8);
+  try(BYTES("s := \"a\\\"\u{3A}:raw; $"::bytes), T.BadCharacter, 3, 23);
+  try(BYTES("s := \"\"\"\n  ab"::bytes), T.OpenString, 3, 12);
+  try(BYTES("s := \"\"\"ab\n"::bytes), T.BlockStart, 3, 12);
+  try(BYTES("s := \"\"\"\n  ab\n  \"\"\"\""::bytes), T.BrokenString, 5, 6)
+END Blocks;
+
+PROCEDURE Numbers(try: Visitor);
+BEGIN
+  try(BYTES("a := 9223372036854775807"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 9223372036854775808"::bytes), T.IntegerRange, 3, 12);
+  try(BYTES("a := 000000000000000000000000000000001"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 07FFFFFFFFFFFFFFFH"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 08000000000000000H"::bytes), T.IntegerRange, 3, 12);
+  try(BYTES("a := 0FF"::bytes), T.NoSuffix, 3, 12);
+  try(BYTES("a := 0FFh"::bytes), T.NoSuffix, 3, 12);
+  try(BYTES("a := 1E5"::bytes), T.NoSuffix, 3, 12);
+  try(BYTES("a := 1."::bytes), T.NoFraction, 3, 12);
+  try(BYTES("a := 1.x"::bytes), T.NoFraction, 3, 12);
+  try(BYTES("a := FLOOR(1.5E3)"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := FLOOR(1.5E+3) + FLOOR(1.5E-3)"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1.5E"::bytes), T.NoExponent, 3, 12);
+  try(BYTES("a := 1.5E-"::bytes), T.NoExponent, 3, 12);
+  try(BYTES("b := 1.7976931348623158E308 > 0.0"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1.7976931348623159E308"::bytes), T.RealRange, 3, 12);
+  try(BYTES("a := 1.5E99999999999999999999999"::bytes), T.RealRange, 3, 12);
+  (* The digits and the exponent together: 1E308 fits, 1E309 does not. *)
+  try(Nines(209, ".0E99"), T.Ok, 0, 0); try(Nines(210, ".0E99"), T.RealRange, 3, 12); try(Nines(300, ".0E9"), T.RealRange, 3, 12); try(Nines(308, ".0"), T.Ok, 0, 0); try(Nines(309, ".0"), T.RealRange, 3, 12);
+  try(BYTES("b := 1.5E-99999999999999999999999 = 0.0"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := 41X; s := 0X; s := 10FFFFX"::bytes), T.Ok, 0, 0);
+  try(BYTES("s := 0D800X"::bytes), T.BadScalar, 3, 12);
+  try(BYTES("s := 110000X"::bytes), T.BadScalar, 3, 12);
+  try(BYTES("s := 0FFFFFFFFFFFFFFFFFFFFFX"::bytes), T.BadScalar, 3, 12);
+  try(BYTES("a := 1..2"::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("a := 1.0.5"::bytes), T.Ok, Anywhere, 0);
+  try(BYTES("a := 0HX"::bytes), T.Ok, Anywhere, 0)
+END Numbers;
+
+PROCEDURE Comments(try: Visitor);
+BEGIN
+  try(BYTES("a := 1(**)+ 2 (***) (****) (*)*)"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1 (* \" ! *) + 1 (* (* *) \n *)"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1 (* (* *)"::bytes), T.OpenComment, 3, 14);
+  try(BYTES("a := 1 (*"::bytes), T.OpenComment, 3, 14);
+  try(BYTES("a := 1 ! x (* y \" $"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1 !\ty\r!\r\n!"::bytes), T.Ok, 0, 0);
+  try(BYTES("a := 1 !x"::bytes), T.LoneMark, 3, 14);
+  try(BYTES("a := 1 !(*x*)"::bytes), T.LoneMark, 3, 14);
+  try(BYTES("a := 1 !!"::bytes), T.LoneMark, 3, 14);
+  try(BYTES("a := 1 (* é *) $"::bytes), T.BadCharacter, 3, 22);
+  try(BYTES("a := 1 *)"::bytes), T.Ok, Anywhere, 0)
+END Comments;
+
+(* Three bytes in a line comment. *)
+PROCEDURE Broken(a, b, c: INTEGER): BYTES;
+VAR bytes: ARRAY 3 OF BYTE;
+BEGIN bytes[0] := a; bytes[1] := b; bytes[2] := c
+RETURN BYTES("! "::bytes) + BYTES(bytes)
+END Broken;
+
+PROCEDURE Characters(try: Visitor);
+BEGIN
+  try(BYTES("a := b_c"::bytes), T.BadCharacter, 3, 13);
+  try(BYTES("a := %"::bytes), T.BadCharacter, 3, 12);
+  try(BYTES("a := é"::bytes), T.BadCharacter, 3, 12);
+  try(BYTES("a := 1\u{C}"::bytes), T.BadCharacter, 3, 13);
+  try(BYTES("a := 1 \u{2028}"::bytes), T.BadCharacter, 3, 14);
+  try(BYTES("a := 1 \0"::bytes), T.ZeroByte, 3, 14);
+  try(BYTES("s := \"\0\""::bytes), T.ZeroByte, 3, 13);
+  try(BYTES("a := 1 (* \0"::bytes), T.ZeroByte, 3, 17);
+  try(Broken(0C3H, 0A9H, 0C3H), T.BadUTF8, 3, 10);
+  try(Broken(0E0H, 09FH, 0BFH), T.BadUTF8, 3, 9);
+  try(Broken(0EDH, 0A0H, 080H), T.BadUTF8, 3, 9);
+  try(Broken(0C1H, 0BFH, 32), T.BadUTF8, 3, 9);
+  try(Broken(0F4H, 090H, 080H), T.BadUTF8, 3, 9);
+  try(Broken(0FFH, 32, 32), T.BadUTF8, 3, 9);
+  try(BYTES("@x"::bytes), T.BadCharacter, 3, 7);
+  try(BYTES("@hinta(a)"::bytes), T.BadCharacter, 3, 7);
+  try(BYTES("a\r\n:=\r\r1\n; $"::bytes), T.BadCharacter, 7, 3);
+  try(BYTES("a := 1; @hint"::bytes), T.Ok, Anywhere, 0)
+END Characters;
+
+PROCEDURE Visit*(try: Visitor);
+BEGIN Quotes(try); Tags(try); Blocks(try); Numbers(try); Comments(try); Characters(try)
+END Visit;
+
+END Cases.

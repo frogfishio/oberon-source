@@ -1,0 +1,386 @@
+(** What each name in some source files means, where a declaration is used, and a
+   renaming that keeps every meaning. Names knows only the files that were added.
+   It says when an answer would need another one.
+
+   Open, Add for each file, and Resolve come first. Then ask with Meaning, Declaration and FindUses, or change with Rename. Close gives
+   the memory back. *)
+MODULE Source.Names;
+IMPORT Source, Strings := Text;
+
+CONST
+  (* What a name means. *)
+  (** A meaning: it is no name that is looked up, such as those in a hint. *)
+  Nothing* = 401;
+  (** A meaning: a declaration in one of the files. *)
+  Declared* = 402;
+  (** A meaning: one of the language, such as INTEGER, ABS or SYSTEM.GET. *)
+  BuiltIn* = 403;
+  (** A meaning: it is in a module that was not added, or behind something from there. *)
+  Unread* = 404;
+  (** A meaning: it is declared nowhere, a mistake, or a part of this module was not added. *)
+  Missing* = 405;
+  (** A meaning: it is declared twice in one place, a mistake. *)
+  Ambiguous* = 406;
+
+  (* Results. *)
+  (** Done. *)
+  Ok* = 0;
+  TooLarge* = Source.TooLarge; TooDeep* = Source.TooDeep; NoSpace* = Source.NoSpace;
+  (** The node, the Uses or the Mentions are of none of the files as they are now, for example from before the last Rename. *)
+  OtherFile* = 6;
+  (** NextUse and NextMention: there is no other one. *)
+  AtEnd* = 9;
+  (** The new name is no name, or it is a word of the language such as END. *)
+  NotAName* = 10;
+  (** The place where it would be declared has that name already. *)
+  Taken* = 11;
+  (** Some name would mean another declaration than now. *)
+  Hidden* = 12;
+  (** The declaration is Ambiguous or in none of the files, or a record it extends is Unread and may have a field with the new name. *)
+  NotSure* = 13;
+  (** The name is free in these files, but modules that were not added may use the declaration. *)
+  Exported* = 14;
+  (** The name is needed as it is: a module, or main in Main. *)
+  Fixed* = 15;
+  (** A file does not follow the grammar, so that nothing can be proved. *)
+  HasMistakes* = 16;
+  (** Add: the same text or the same path is there already. *)
+  AddedTwice* = 17;
+
+  (* What a symbol is. *)
+  OfLanguage = 1; OfImport = 2; OfModule = 3; OfConstant = 4; OfType = 5; OfVariable = 6; OfParameter = 7; OfField = 8; OfProcedure = 9;
+  (* What a scope is. *)
+  Block = 1; Record = 2; Parameters = 3;
+
+  Width = 32;         (* Of a page. *)   (* LIMITS.md#blocks *)
+  None = -1;          (* No node. *)
+
+TYPE
+  Module = POINTER TO ModuleRecord;
+  Scope = POINTER TO ScopeRecord;
+  Symbol = POINTER TO SymbolRecord;
+  TypeName = POINTER TO TypeNameRecord;
+  Field = POINTER TO FieldRecord;
+  Word = POINTER TO WordRecord;
+  Narrow = POINTER TO NarrowRecord;
+  Use = POINTER TO UseRecord;
+  Unit = POINTER TO UnitRecord;
+  Page = POINTER TO PageRecord;
+
+  (* What can be found by a number: words by one made of their letters, symbols of a word by their scope, scopes and uses
+     by their node. *)
+  Thing = POINTER TO ThingRecord;
+  ThingRecord = RECORD key: INTEGER; older: Thing END;
+  PageRecord = RECORD (ThingRecord) things: ARRAY Width OF Thing; below: ARRAY Width OF Page END;
+
+  (* The letters of a name, once for all that have it. So the time to find a name does not depend on how many scopes are around
+     it, or how many records its record extends. *)
+  WordRecord = RECORD (ThingRecord)
+    text: BYTES; start, count: INTEGER;
+    one: Symbol; others: Page;             (* What has this name: the first one, and the others by the numbers of their scopes. *)
+    nearest: Symbol;                       (* While names are looked up: the one of the innermost procedure around, or record that is extended. *)
+    fields: Field;                         (* The last one in the order of the records. *)
+    module: Module
+  END;
+
+  ModuleRecord = RECORD (ThingRecord)
+    word: Word;                            (* Its name, with the points. *)
+    read, known: BOOLEAN;                  (* known: SYSTEM or C, which are in no file. *)
+    scope: Scope; self: Symbol             (* self is the module as a declaration. *)
+  END;
+
+  ScopeRecord = RECORD (ThingRecord)
+    number, kind: INTEGER; unit: Unit; node, last: INTEGER;     (* last is a token. *)
+    outer: Scope; module: Module; owner: Symbol;
+    symbols: Symbol;                       (* All that have a name of their own here. *)
+    (* Records only. Those that extend others are inside them, and so are their numbers from enter to leave. *)
+    base, extension, sibling: Scope; needs: Module;
+    enter, leave: INTEGER
+  END;
+
+  SymbolRecord = RECORD (ThingRecord)
+    kind: INTEGER; word: Word; scope: Scope; module: Module; unit: Unit;
+    node: INTEGER;                         (* The Definition, the Import, or the Path of a module. *)
+    type: INTEGER;                         (* The node of its type, or None. *)
+    start: INTEGER;                        (* Of the name in its file. *)
+    exported, twice: BOOLEAN;
+    first, last: Use;
+    next, hidden: Symbol;                  (* Of the same scope, and of the same name in a scope around it. *)
+    narrow: Narrow
+  END;
+
+  (* What a name of a type stands for in the end, when all names on the way are followed: a node, or a module that is Unread. *)
+  TypeNameRecord = RECORD (SymbolRecord) state: INTEGER; endUnit: Unit; endNode: INTEGER; endNeeds: Module END;
+
+  (* Fields of one name are in two lists: all of them, and those of the records that are extended (above). The jumps are for
+     going back many at once: of two that follow each other the later one jumps twice as far, or by one. *)
+  FieldRecord = RECORD (SymbolRecord)
+    back, jump: Field; place: INTEGER;
+    above, leap: Field; level: INTEGER
+  END;
+
+  (* In the arm of a type CASE its variable has another type, up to a token. *)
+  NarrowRecord = RECORD symbol: Symbol; node, last: INTEGER; outer, next: Narrow END;
+
+  (* A name in a file. *)
+  UseRecord = RECORD (ThingRecord)
+    unit: Unit; node, token, meaning: INTEGER; declares: BOOLEAN;
+    symbol: Symbol; needs: Module;
+    next, following: Use                   (* Of the same symbol, and of the same file. *)
+  END;
+
+  UnitRecord = RECORD
+    file: Source.File; path: STRING; number, uses: INTEGER; module: Module; imports: Scope; nodes: Page;
+    first, last: Use; next: Unit;
+    turn: Unit                             (* The one that was asked for before this one. *)
+  END;
+
+  Store = POINTER TO StoreRecord;
+  StoreRecord = RECORD
+    number: INTEGER;                       (* Another one after each change. *)
+    resolved, full: BOOLEAN;               (* full: out of memory. *)
+    first, last: Unit; units: INTEGER;
+    turn, at: Unit;                        (* The one of the last question, and of the last number. *)
+    scopes: INTEGER;
+    things: Thing;                         (* All of them, the newest first. *)
+    words: Page; prelude: Scope
+  END;
+
+  (** Some files with the meaning of all names in them. It needs Open and Close. *)
+  Names* = RECORD
+    data: Store;
+    refused: BOOLEAN; file, node: INTEGER; reason: STRING     (* Of the last Rename or CheckName. *)
+  END;
+
+  (** The uses of a declaration, one by one: see FindUses. *)
+  Uses* = RECORD number: INTEGER; at: Use END;
+  (** The places of a name in comments, strings and hints, one by one: see FindMentions. *)
+  Mentions* = RECORD number: INTEGER; name: BYTES; unit: Unit; token, at, hint: INTEGER END;
+  (** One of these places: the number of the file, the bytes, and the line and column. *)
+  Mention* = RECORD
+    file*: INTEGER;
+    start*, count*: INTEGER;
+    place*: Source.Position
+  END;
+
+VAR stores: INTEGER;
+
+(** Start with no files. A Names that was opened before must be closed first. *)
+PROCEDURE Open*(VAR names: Names);
+BEGIN names.data := NIL; names.refused := FALSE; names.file := 0; names.node := None; names.reason := ""
+END Open;
+
+(** Give the memory back. A copy of a Names shares it, and cannot be used after a Close or a Rename of the other one. *)
+PROCEDURE Close*(VAR names: Names);
+BEGIN Release(names.data); Open(names)
+END Close;
+
+(** Add a file: a module, or one part of a module. path is where it came from, for PathOf, or ""; nothing is read
+   there. All parts of a module share their names, also the private ones. If a part is left out, its names are Missing. Two
+   programs, each with its own Main, need a Names each. Resolve must follow after the last Add. Ok, AddedTwice or NoSpace. *)
+PROCEDURE Add*(VAR names: Names; file: Source.File; path: STRING): INTEGER;
+VAR u: Unit; status: INTEGER;
+BEGIN
+  status := Ok; IF names.data = NIL THEN MakeStore(names.data) END;
+  IF names.data = NIL THEN status := NoSpace
+  ELSE
+    u := names.data.first; WHILE (u # NIL) & ((path = "") OR (u.path # path)) & ((LEN(Source.Bytes(u.file)) # LEN(Source.Bytes(file))) OR (Source.Bytes(u.file) # Source.Bytes(file))) DO u := u.next END;
+    IF u # NIL THEN status := AddedTwice ELSIF ~AddUnit(names.data, file, path) THEN status := NoSpace END;
+    names.data.resolved := FALSE
+  END
+RETURN status
+END Add;
+
+(** Find out what every name in all files means. Without it the other calls trap. Ok or NoSpace. *)
+PROCEDURE Resolve*(VAR names: Names): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok; IF names.data = NIL THEN MakeStore(names.data) END;
+  IF names.data = NIL THEN status := NoSpace ELSIF ~names.data.resolved THEN ResolveAll(names.data); IF names.data.full THEN status := NoSpace END END
+RETURN status
+END Resolve;
+
+(** How many files were added. *)
+PROCEDURE FileCount*(names: Names): INTEGER;
+VAR count: INTEGER;
+BEGIN count := 0; IF names.data # NIL THEN count := names.data.units END
+RETURN count
+END FileCount;
+
+(* Files are asked for in their order most often. *)
+PROCEDURE UnitAt(names: Names; number: INTEGER): Unit;
+VAR u: Unit;
+BEGIN
+  ASSERT((number >= 0) & (number < FileCount(names))); u := names.data.at; IF (u = NIL) OR (u.number > number) THEN u := names.data.first END;
+  WHILE u.number < number DO u := u.next END; names.data.at := u
+RETURN u
+END UnitAt;
+
+(** A file by its number: they are counted from 0 in the order of Add. After a Rename it is the new text. *)
+PROCEDURE GetFile*(names: Names; number: INTEGER; VAR file: Source.File);
+VAR u: Unit;
+BEGIN
+  u := UnitAt(names, number); file := u.file
+END GetFile;
+
+(** The path that was given to Add with a file, by its number. *)
+PROCEDURE PathOf*(names: Names; number: INTEGER): STRING;
+VAR u: Unit;
+BEGIN
+  u := UnitAt(names, number)
+RETURN u.path
+END PathOf;
+
+(* ---- Questions ---- *)
+
+(* The file of a node. The files that were asked for last are looked at first. *)
+PROCEDURE UnitOf(names: Names; n: Source.Node): Unit;
+VAR u, last: Unit;
+BEGIN
+  ASSERT((names.data # NIL) & names.data.resolved); u := names.data.turn; last := NIL;
+  WHILE (u # NIL) & ~Source.IsOf(n, u.file) DO last := u; u := u.turn END;
+  IF (u # NIL) & (last # NIL) THEN last.turn := u.turn; u.turn := names.data.turn; names.data.turn := u END
+RETURN u
+END UnitOf;
+
+PROCEDURE UseAt(names: Names; n: Source.Node): Use;
+VAR u: Unit; use: Use;
+BEGIN use := NIL; u := UnitOf(names, n); IF u # NIL THEN use := UseOf(u, n) END
+RETURN use
+END UseAt;
+
+(* Where a symbol is declared, if a file has it. *)
+PROCEDURE NodeOf(s: Symbol; VAR file: INTEGER; VAR declaration: Source.Node): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN found := (s # NIL) & (s.unit # NIL); IF found THEN file := s.unit.number; Source.GetNode(s.unit.file, s.node, declaration) END
+RETURN found
+END NodeOf;
+
+(** Where a node is, for messages: the path of its file with line and column, for example src/Main.ob:12:5. "" for a node of
+   none of the files. *)
+PROCEDURE PlaceOf*(names: Names; n: Source.Node): STRING;
+VAR u: Unit; place: Source.Position; s: STRING;
+BEGIN
+  u := UnitOf(names, n); s := "";
+  IF u # NIL THEN Source.Place(u.file, Source.Start(n), place); s := Source.PlaceText(place); IF u.path # "" THEN s := u.path + ":" + s END END
+RETURN s
+END PlaceOf;
+
+(** What a name means: Nothing to Ambiguous, or OtherFile. n is a Name, a Field, a Definition, an Import, a Path, or a
+   Qualified, which stands for the second of its two names. *)
+PROCEDURE Meaning*(names: Names; n: Source.Node): INTEGER;
+VAR use: Use; result: INTEGER;
+BEGIN
+  result := Nothing; use := UseAt(names, n);
+  IF use # NIL THEN result := use.meaning ELSIF UnitOf(names, n) = NIL THEN result := OtherFile END
+RETURN result
+END Meaning;
+
+(** The declaration that a name means, and the number of its file: a Definition, the Import for the name of an imported
+   module, and the first Path of a module for a Path. FALSE if it is not Declared. *)
+PROCEDURE Declaration*(names: Names; n: Source.Node; VAR file: INTEGER; VAR declaration: Source.Node): BOOLEAN;
+VAR use: Use;
+BEGIN use := UseAt(names, n)
+RETURN (use # NIL) & (use.meaning = Declared) & NodeOf(use.symbol, file, declaration)
+END Declaration;
+
+(** The module that must be added to know more about a name that is Unread, for example "IO.Files". Otherwise "". *)
+PROCEDURE Needs*(names: Names; n: Source.Node): STRING;
+VAR use: Use; name: STRING;
+BEGIN use := UseAt(names, n); name := ""; IF (use # NIL) & (use.needs # NIL) THEN name := ModuleName(use.needs) END
+RETURN name
+END Needs;
+
+(** What a name would mean if it stood at n alone, not behind a point: Declared, BuiltIn, Missing, Ambiguous or OtherFile. *)
+PROCEDURE Lookup*(names: Names; n: Source.Node; name: STRING; VAR file: INTEGER; VAR declaration: Source.Node): INTEGER;
+VAR u: Unit; s: Symbol; result: INTEGER; text: BYTES;
+BEGIN
+  u := UnitOf(names, n); result := OtherFile;
+  IF u # NIL THEN
+    text := Strings.Encode(name); s := FindName(names.data, u, BlockOf(u, n), text); result := MeaningOf(s);
+    IF NodeOf(s, file, declaration) THEN END
+  END
+RETURN result
+END Lookup;
+
+(** Get ready for the uses of a declaration. Ok, or OtherFile. *)
+PROCEDURE FindUses*(names: Names; declaration: Source.Node; VAR uses: Uses): INTEGER;
+VAR use: Use; status: INTEGER;
+BEGIN
+  status := Ok; uses.at := NIL; uses.number := 0; use := UseAt(names, declaration);
+  IF use # NIL THEN uses.number := names.data.number; IF use.symbol # NIL THEN uses.at := use.symbol.first END
+  ELSIF UnitOf(names, declaration) = NIL THEN status := OtherFile ELSE uses.number := names.data.number END
+RETURN status
+END FindUses;
+
+(** The next use, file by file in the order of the text: Ok, AtEnd, or OtherFile after a Rename. The declaration itself is
+   no use, the name behind END is one. *)
+PROCEDURE NextUse*(names: Names; VAR uses: Uses; VAR file: INTEGER; VAR use: Source.Node): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := AtEnd;
+  IF (names.data = NIL) OR (names.data.number # uses.number) THEN status := OtherFile
+  ELSE
+    WHILE (uses.at # NIL) & uses.at.declares DO uses.at := uses.at.next END;
+    IF uses.at # NIL THEN status := Ok; file := uses.at.unit.number; Source.GetNode(uses.at.unit.file, uses.at.node, use); uses.at := uses.at.next END
+  END
+RETURN status
+END NextUse;
+
+(** Get ready to look for a name in comments, strings and hints, where Rename changes nothing. *)
+PROCEDURE FindMentions*(names: Names; name: STRING; VAR mentions: Mentions);
+BEGIN
+  ASSERT((names.data # NIL) & names.data.resolved);
+  mentions.name := Strings.Encode(name); mentions.number := names.data.number; mentions.unit := names.data.first; mentions.token := 0; mentions.at := 0; mentions.hint := -1
+END FindMentions;
+
+(** The next place: Ok, AtEnd, or OtherFile after a Rename. The name must stand there as a whole
+   word: Old is not found in OldName. *)
+PROCEDURE NextMention*(names: Names; VAR mentions: Mentions; VAR mention: Mention): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := AtEnd;
+  IF (names.data = NIL) OR (names.data.number # mentions.number) THEN status := OtherFile
+  ELSIF StepMention(mentions, mention) THEN status := Ok END
+RETURN status
+END NextMention;
+
+(** Could this declaration have that name? Ok, Exported if it could but others may use it, or why not. *)
+PROCEDURE CheckName*(VAR names: Names; declaration: Source.Node; name: STRING): INTEGER;
+RETURN Change(names, declaration, name, FALSE, FALSE)
+END CheckName;
+
+(** Give a declaration another name, here and wherever it is used. With Ok every name in the files means the same
+   declaration as before: Rename makes the new files, and compares name by name. Otherwise nothing has changed. After it all
+   nodes and Uses of files that changed are out of date, and are answered with OtherFile.
+
+   Comments, strings and hints keep the old name; FindMentions finds them. In two places Rename adds to the text:
+   IMPORT IO.Files becomes IMPORT New := IO.Files, and a foreign procedure without a link name gets its old name as one:
+   PROCEDURE New(): INT32 ["old"].
+
+   A declaration that is exported is refused with Exported, because modules that are not here may use it. *)
+PROCEDURE Rename*(VAR names: Names; declaration: Source.Node; name: STRING): INTEGER;
+RETURN Change(names, declaration, name, TRUE, FALSE)
+END Rename;
+
+(** The same for a declaration that is exported. All modules that use it must be among the files: a module that is
+   missing here will no longer compile, or, if it extends a record, may mean something else. *)
+PROCEDURE RenameExported*(VAR names: Names; declaration: Source.Node; name: STRING): INTEGER;
+RETURN Change(names, declaration, name, TRUE, TRUE)
+END RenameExported;
+
+(** The name that was in the way of the last CheckName or Rename. FALSE if it was not refused, or for no single name. *)
+PROCEDURE Problem*(names: Names; VAR file: INTEGER; VAR n: Source.Node): BOOLEAN;
+VAR found: BOOLEAN; f: Source.File;
+BEGIN
+  found := names.refused & (names.node # None);
+  IF found THEN file := names.file; GetFile(names, file, f); Source.GetNode(f, names.node, n) END
+RETURN found
+END Problem;
+
+(** Why the last CheckName or Rename was refused, in a sentence, or "". *)
+PROCEDURE Reason*(names: Names): STRING;
+RETURN names.reason
+END Reason;
+
+END Source.Names.

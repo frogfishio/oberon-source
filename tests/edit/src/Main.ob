@@ -1,0 +1,403 @@
+(* Edits with the text they must give, and edits at random that a second, simple program judges.
+   With arguments: random SEED COUNT FOLDER FILE ...   does COUNT rounds on each FILE, and writes each result
+   that Apply calls Ok to FOLDER, so that the compiler can read it. *)
+MODULE Main;
+IMPORT Source, Edit := Source.Edit, T := Source.Tokens, Judge, Cases, Random, Text, Time, Process, Files := IO.Files, Console := IO.Console;
+
+VAR random: Random.State; failed, written, fine, done: INTEGER; folder: STRING; results: ARRAY 10 OF INTEGER;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+PROCEDURE Decoded(data: BYTES): STRING;
+VAR s: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(data, s, at) = 0)
+RETURN s
+END Decoded;
+
+PROCEDURE Fail(what, wanted, found: STRING);
+BEGIN INC(failed); Print(what + "\n    wanted: " + wanted + "\n    found:  " + found)
+END Fail;
+
+PROCEDURE Make(VAR e: Edit.Edits; kind: INTEGER; n: Source.Node; text: STRING);
+BEGIN
+  IF kind = Judge.Remove THEN Edit.Remove(e, n) ELSIF kind = Judge.Replace THEN Edit.Replace(e, n, text)
+  ELSIF kind = Judge.Before THEN Edit.Before(e, n, text) ELSE Edit.After(e, n, text) END
+END Make;
+
+(* ---- Cases ---- *)
+
+(* The first node with a text, and of a kind if there is a colon in front: Name:x. *)
+PROCEDURE Named(f: Source.File; name: STRING; VAR n: Source.Node);
+VAR w: Source.Walker; kind, text: STRING; found: BOOLEAN;
+BEGIN
+  IF ~Text.Cut(name, "@", kind, text) THEN kind := ""; text := name END;
+  Source.Root(f, n); Source.Walk(n, w); found := FALSE;
+  WHILE ~found & Source.Step(w, n) DO
+    found := ((kind = "") & (Source.Kind(n) # Source.Statements) OR (Source.KindName(Source.Kind(n)) = kind)) & ((Source.Text(n) = text) OR (Source.NameOf(n) = text) & (kind # ""))
+  END;
+  IF ~found THEN Print("no " + name) END; ASSERT(found)
+END Named;
+
+(* The edits have && between them: - NODE, = NODE | TEXT, < NODE | TEXT, > NODE | TEXT. The result is the new text, or the status with the
+   text of the node that is to blame and the reason. *)
+PROCEDURE Try(before, script, wanted: STRING);
+VAR f, g: Source.File; e: Edit.Edits; n: Source.Node; line, rest, sign, name, text, found: STRING; status, kind: INTEGER;
+BEGIN
+  status := Source.Parse(Text.Encode(before), f); g := f; Edit.Open(e, f); rest := script;
+  WHILE rest # "" DO
+    IF ~Text.Cut(rest, " && ", line, rest) THEN line := rest; rest := "" END;
+    ASSERT(Text.Cut(line, " ", sign, name)); IF ~Text.Cut(name, " | ", name, text) THEN text := "" END;
+    IF sign = "-" THEN kind := Judge.Remove ELSIF sign = "=" THEN kind := Judge.Replace ELSIF sign = "<" THEN kind := Judge.Before ELSE kind := Judge.After END;
+    Named(f, name, n); Make(e, kind, n, text)
+  END;
+  status := Edit.Apply(e, g); found := Decoded(Source.Bytes(g));
+  IF status # Edit.Ok THEN
+    ASSERT(found = before); found := Text.FromInt(status); IF Edit.Problem(e, n) THEN found := found + " " + Judge.Shown(f, Source.Start(n), Source.Start(n) + Source.Count(n)) END;
+    found := found + ": " + Edit.Reason(e)
+  ELSE ASSERT(~Edit.Problem(e, n) & (Edit.Reason(e) = "")) END;
+  IF found # wanted THEN Fail(script + " in\n" + before, wanted, found) END
+END Try;
+
+(* ---- What the calls refuse ---- *)
+
+PROCEDURE Strangers;
+VAR f, g, h: Source.File; e: Edit.Edits; n, a: Source.Node; limits: Source.Limits;
+BEGIN
+  ASSERT(Source.Parse(BYTES("MODULE M; VAR a: T; END M."::bytes), f) = Source.Ok); ASSERT(Source.Parse(BYTES("MODULE N; VAR a: T; END N."::bytes), g) = Source.Ok);
+  Edit.Open(e, f); h := f; ASSERT((Edit.Apply(e, h) = Edit.Ok) & (Source.Bytes(h) = Source.Bytes(f)));
+  (* Of another file, none, and of the file before the last Apply. *)
+  Named(g, "Definition@a", a); Edit.Replace(e, a, "b"); ASSERT((Edit.Apply(e, h) = Edit.OtherFile) & ~Edit.Problem(e, n) & (Edit.Reason(e) # ""));
+  Edit.Open(e, f); ASSERT(~Source.Parent(a, n) OR ~Source.First(a, n)); Edit.Remove(e, n); ASSERT(Edit.Apply(e, h) = Edit.OtherFile);
+  Named(f, "Definition@a", a); Edit.Open(e, f); Edit.Replace(e, a, "b"); ASSERT((Edit.Apply(e, h) = Edit.Ok) & (Source.Bytes(h) = BYTES("MODULE M; VAR b: T; END M."::bytes)));
+  Edit.Replace(e, a, "c"); ASSERT((Edit.Apply(e, h) = Edit.OtherFile) & (Source.Bytes(h) = BYTES("MODULE M; VAR b: T; END M."::bytes)));
+  (* The next edits are for the new file. *)
+  Edit.Open(e, f); Edit.Replace(e, a, "b"); ASSERT(Edit.Apply(e, h) = Edit.Ok); Named(h, "Definition@b", a); Edit.After(e, a, ", c"); ASSERT(Edit.Apply(e, h) = Edit.Ok);
+  ASSERT(Source.Bytes(h) = BYTES("MODULE M; VAR b, c: T; END M."::bytes));
+  (* The limits of the file hold for the new text. *)
+  Source.Defaults(limits); limits.bytes := 26; ASSERT(Source.ParseWithin(BYTES("MODULE M; VAR a: T; END M."::bytes), limits, f) = Source.Ok); h := f;
+  Named(f, "Definition@a", a); Edit.Open(e, f); Edit.Replace(e, a, "b"); ASSERT(Edit.Apply(e, h) = Edit.Ok);
+  Edit.Open(e, f); h := f; Edit.Replace(e, a, "aa"); ASSERT((Edit.Apply(e, h) = Edit.TooLarge) & (Source.Bytes(h) = Source.Bytes(f)) & (Edit.Reason(e) # ""));
+  Source.Defaults(limits); limits.depth := 12; ASSERT(Source.ParseWithin(BYTES("MODULE M; CONST a = b; END M."::bytes), limits, f) = Source.Ok);
+  Named(f, "b", a); Edit.Open(e, f); Edit.Replace(e, a, "(((((((b)))))))"); ASSERT(Edit.Apply(e, h) = Edit.TooDeep);
+  (* The version of the file too. *)
+  Source.Defaults(limits); limits.version := Source.Version13; ASSERT(Source.ParseWithin(BYTES("MODULE M; CONST a = b; END M."::bytes), limits, f) = Source.Ok);
+  Named(f, "b", a); Edit.Open(e, f); Edit.Replace(e, a, "\"0A\"\u{3A}:hex"); ASSERT(Edit.Apply(e, h) = Edit.Ok)
+END Strangers;
+
+(* ---- Edits at random ---- *)
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(random, n, value)) RETURN value
+END Below;
+
+PROCEDURE RemarksOf(f: Source.File): STRING;
+VAR s: Judge.Script;
+BEGIN s.count := 0
+RETURN Judge.Remarks(s, f)
+END RemarksOf;
+
+(* The tree as text, with the texts of its leaves. *)
+PROCEDURE Shown(n: Source.Node): STRING;
+VAR result: STRING; child: Source.Node; more: BOOLEAN;
+BEGIN
+  result := Source.KindName(Source.Kind(n)) + Text.FromInt(Source.Role(n)) + "/" + Text.FromInt(Source.Operator(n)); more := Source.First(n, child);
+  IF ~more THEN result := result + "<" + Source.Text(n) + ">" ELSE result := result + "("; WHILE more DO result := result + Shown(child); more := Source.Next(child) END; result := result + ")" END
+RETURN result
+END Shown;
+
+PROCEDURE IsExpression(kind: INTEGER): BOOLEAN;
+RETURN (kind >= Source.Integer) & (kind <= Source.Designator) & (kind # Source.Range) OR (kind = Source.Name)
+END IsExpression;
+
+PROCEDURE Around(f: Source.File; at: INTEGER): STRING;
+VAR from, to: INTEGER;
+BEGIN from := at - 40; IF from < 0 THEN from := 0 END; to := at + 80; IF to > LEN(Source.Bytes(f)) THEN to := LEN(Source.Bytes(f)) END
+RETURN Judge.Shown(f, from, to)
+END Around;
+
+(* Is it the text with something of the kind of inner in the place of #? *)
+PROCEDURE Matches(pattern, text, inner: STRING): BOOLEAN;
+VAR left, right, kind, rest, middle: STRING; ok: BOOLEAN; i: INTEGER;
+BEGIN
+  ok := Text.Cut(pattern, "#", left, right) & Text.StartsWith(text, left) & Text.EndsWith(text, right) & (LEN(text) >= LEN(left) + LEN(right));
+  IF ok THEN
+    ASSERT(Text.Substr(text, LEN(left), LEN(text) - LEN(left) - LEN(right), middle));
+    (* Role and operator stand between the kind and the first bracket. *)
+    i := 0; WHILE (inner[i] # "(") & (inner[i] # "<") DO INC(i) END; ASSERT(Text.Substr(inner, i, LEN(inner) - i, rest));
+    kind := ""; i := 0; WHILE (inner[i] < "0") OR (inner[i] > "9") DO kind := kind + STR(inner[i]); INC(i) END;
+    ok := Text.StartsWith(middle, kind) & Text.EndsWith(middle, rest) & (LEN(middle) <= LEN(kind) + LEN(rest) + 7)
+  END
+RETURN ok
+END Matches;
+
+PROCEDURE After(s: STRING): STRING;
+VAR left, right: STRING;
+BEGIN ASSERT(Text.Cut(s, "#", left, right))
+RETURN right
+END After;
+
+(* With parentheses around the new operand nothing around it can change. Without them the tree must be the same but for the
+   parentheses. A Replace that Apply refuses for another reason than this one is a fault, and one that it lets pass too. *)
+PROCEDURE TryOperand(f: Source.File);
+VAR a, b, up: Source.Node; text, wrapped, bare, inner: STRING; g, h: Source.File; e: Edit.Edits; status, start: INTEGER; bytes: BYTES; same, once: BOOLEAN; front, back: STRING;
+BEGIN
+  Source.GetNode(f, Below(Source.NodeCount(f)), a); Source.GetNode(f, Below(Source.NodeCount(f)), b);
+  (* The first part of a designator may be a longer one: that is the same with parentheses and without them. *)
+  IF IsExpression(Source.Kind(a)) & IsExpression(Source.Kind(b)) & Source.Parent(a, up) & (Source.Kind(up) # Source.Designator) THEN
+    text := Source.Text(b); start := Source.Start(a); front := Judge.Shown(f, 0, start); back := Judge.Shown(f, start + Source.Count(a), LEN(Source.Bytes(f)));
+    IF Source.Parse(Text.Encode(front + "(" + text + ")" + back), g) = Source.Ok THEN
+      once := TRUE; bytes := Text.Encode(front + text + back); same := Source.Parse(bytes, h) = Source.Ok;
+      ASSERT(Source.NodeAt(g, start, up) & (Source.Kind(up) = Source.Group)); wrapped := Shown(up); ASSERT(Source.First(up, b)); inner := Shown(b);
+      Source.Root(g, up); wrapped := Shown(up);
+      IF same THEN
+        ASSERT(Source.NodeAt(g, start, b)); ASSERT(Text.Replace(wrapped, Shown(b), "#", wrapped)); Source.Root(h, up); bare := Shown(up);
+        (* The new operand has the role and the operator of the parentheses. *)
+        once := ~Text.Contains(After(wrapped), "#"); same := Matches(wrapped, bare, inner)
+      END;
+      Edit.Open(e, f); Edit.Replace(e, a, text); status := Edit.Apply(e, g); INC(done);
+      IF once & (same # (status = Edit.Ok)) THEN Fail("operand " + Source.Text(a) + " by " + text + " in " + Around(f, start), Text.FromInt(ORD(~same)), Text.FromInt(status) + " " + Edit.Reason(e))
+      ELSIF once & same THEN ASSERT(Source.Bytes(g) = bytes); INC(fine) END
+    END
+  END
+END TryOperand;
+
+(* Up to six edits. The texts come from other nodes of the file. *)
+PROCEDURE Draw(f: Source.File; VAR s: Judge.Script);
+VAR i, k: INTEGER; n, other: Source.Node; list: Source.Node; near: BOOLEAN; sign: STRING;
+BEGIN
+  s.count := 1 + Below(6); near := Below(3) = 0; Source.GetNode(f, Below(Source.NodeCount(f)), list);
+  FOR i := 0 TO s.count - 1 DO
+    REPEAT
+      IF near THEN k := Source.Number(list) - Below(12); IF k < 0 THEN k := 0 END ELSE k := Below(Source.NodeCount(f)) END; Source.GetNode(f, k, n)
+    UNTIL Below(3) + ORD((Source.Kind(n) >= Source.Imports) & (Source.Kind(n) < Source.Name) OR (Source.Kind(n) >= Source.Statements) & (Source.Kind(n) <= Source.For)) > 1;
+    s.node[i] := n; s.kind[i] := 1 + Below(4); IF Below(4) = 0 THEN s.kind[i] := Judge.Remove END;
+    k := 0; REPEAT Source.GetNode(f, Below(Source.NodeCount(f)), other); INC(k) UNTIL (Source.Kind(other) = Source.Kind(n)) OR (k > 60);
+    s.text[i] := Source.Text(other); IF Text.Contains(s.text[i], "(*") OR Text.Contains(s.text[i], "!") OR Text.Contains(s.text[i], "\n") THEN s.text[i] := "zz" END;
+    IF Below(8) = 0 THEN s.text[i] := "a; b" ELSIF Below(12) = 0 THEN s.text[i] := "END" ELSIF Below(12) = 0 THEN s.text[i] := "" END;
+    IF (s.kind[i] = Judge.Replace) & ((Source.Kind(other) # Source.Kind(n)) OR (s.text[i] # Source.Text(other))) THEN s.text[i] := " " + s.text[i] + " " END;
+    IF (s.kind[i] = Judge.Before) OR (s.kind[i] = Judge.After) THEN
+      sign := " "; k := Source.Kind(n);
+      IF k = Source.Definition THEN sign := ", " ELSIF (k < Source.Name) OR (k >= Source.Statements) & (k <= Source.For) THEN sign := "; " END;
+      IF Below(3) > 0 THEN IF s.kind[i] = Judge.Before THEN s.text[i] := s.text[i] + sign ELSE s.text[i] := sign + s.text[i] END END;
+      s.text[i] := " " + s.text[i] + " "
+    END
+  END
+END Draw;
+
+(* Where the comments above a node start. *)
+PROCEDURE FrontOf(f: Source.File; n: Source.Node): INTEGER;
+VAR c: Source.Comments; one: Source.Comment; at: INTEGER; up: Source.Node; more: BOOLEAN;
+BEGIN
+  at := Source.Start(n); up := n; more := TRUE;
+  WHILE more & (Source.FirstToken(up) = Source.FirstToken(n)) DO
+    Source.OpenComments(c, up, Source.Above); IF Source.NextComment(c, one) & (one.start < at) THEN at := one.start END; more := Source.Parent(up, up)
+  END
+RETURN at
+END FrontOf;
+
+PROCEDURE Told(s: Judge.Script; f: Source.File): STRING;
+VAR i: INTEGER; result: STRING;
+BEGIN
+  FOR i := 0 TO s.count - 1 DO
+    result := result + "\n  " + Text.FromInt(s.kind[i]) + " " + Source.KindName(Source.Kind(s.node[i])) + " at " + Text.FromInt(Source.Start(s.node[i])) + " [" + Source.Text(s.node[i]) + "] | " + s.text[i]
+  END
+RETURN result
+END Told;
+
+(* The text after edits without a Remove, put together by hand. *)
+PROCEDURE Spliced(s: Judge.Script; f: Source.File): STRING;
+VAR at, i, end: INTEGER; result: STRING; n: Source.Node; all: STRING;
+BEGIN
+  all := ""; at := 0;
+  WHILE at <= LEN(Source.Bytes(f)) DO
+    end := at;
+    FOR i := 0 TO s.count - 1 DO
+      n := s.node[i]; IF (s.kind[i] = Judge.Before) & (FrontOf(f, n) = at) OR (s.kind[i] = Judge.After) & (Source.Start(n) + Source.Count(n) = at) THEN result := result + s.text[i] END
+    END;
+    FOR i := 0 TO s.count - 1 DO IF (s.kind[i] = Judge.Replace) & (Source.Start(s.node[i]) = at) THEN result := result + s.text[i]; end := at + Source.Count(s.node[i]) END END;
+    IF end = at THEN IF at < LEN(Source.Bytes(f)) THEN result := result + Judge.Shown(f, at, at + 1) END; INC(at) ELSE at := end END
+  END
+RETURN result
+END Spliced;
+
+(* Are there texts for one place at different nodes? The order of the calls counts, and the judge knows only that of the nodes. *)
+PROCEDURE Crowded(s: Judge.Script; f: Source.File): BOOLEAN;
+VAR i, j: INTEGER; crowded: BOOLEAN;
+
+  PROCEDURE PlaceOf(i: INTEGER): INTEGER;
+  VAR at: INTEGER;
+  BEGIN
+    at := -1 - i; IF s.kind[i] = Judge.Before THEN at := FrontOf(f, s.node[i]) ELSIF s.kind[i] = Judge.After THEN at := Source.Start(s.node[i]) + Source.Count(s.node[i]) END
+  RETURN at
+  END PlaceOf;
+
+BEGIN
+  crowded := FALSE;
+  FOR i := 0 TO s.count - 1 DO
+    FOR j := 0 TO i - 1 DO crowded := crowded OR (Source.Number(s.node[i]) # Source.Number(s.node[j])) & (PlaceOf(i) = PlaceOf(j)) END
+  END
+RETURN crowded
+END Crowded;
+
+PROCEDURE TryRandom(f: Source.File; name: STRING; ascii: BOOLEAN);
+VAR s: Judge.Script; e: Edit.Edits; g, h: Source.File; i, status, judged: INTEGER; removes, inserts, usual, conflict: BOOLEAN; root: Source.Node; words, remarks: STRING; report: Files.Report;
+BEGIN
+  Draw(f, s); Edit.Open(e, f); removes := FALSE; inserts := FALSE;
+  FOR i := 0 TO s.count - 1 DO
+    Make(e, s.kind[i], s.node[i], s.text[i]); removes := removes OR (s.kind[i] = Judge.Remove); inserts := inserts OR (s.kind[i] = Judge.Before) OR (s.kind[i] = Judge.After)
+  END;
+  FOR i := 0 TO s.count - 1 DO IF s.kind[i] = Judge.Remove THEN Judge.Widen(s.node[i]) END END;
+  g := f; status := Edit.Apply(e, g); INC(done); INC(results[status]); conflict := Judge.Conflict(s);
+  IF status # Edit.Ok THEN ASSERT(Source.Bytes(g) = Source.Bytes(f)) END;
+  IF conflict # (status = Edit.Overlap) THEN
+    IF conflict OR ~(removes & inserts) THEN Fail(name + Told(s, f), "conflict " + Text.FromInt(ORD(conflict)), Text.FromInt(status) + " " + Edit.Reason(e)) END
+  ELSIF ~conflict THEN
+    usual := ~Crowded(s, f); Source.Root(f, root); IF Judge.Gone(s, root) THEN words := "" ELSE words := Judge.Render(s, f, root, usual) END;
+    IF usual THEN
+      judged := Source.Parse(Text.Encode(words), h);
+      IF status = Edit.Ok THEN
+        IF Judge.Words(h) # Judge.Words(g) THEN Fail(name + Told(s, f), Judge.Words(h), Judge.Words(g)) END;
+        ASSERT(judged = Source.Ok)
+      ELSIF (status = Edit.NewMistake) # (judged = Source.Syntax) THEN Fail(name + Told(s, f), "status " + Text.FromInt(judged) + words, Text.FromInt(status) + " " + Edit.Reason(e)) END
+    END;
+    IF status = Edit.Ok THEN
+      remarks := Judge.Remarks(s, f); IF remarks # RemarksOf(g) THEN Fail(name + Told(s, f), remarks, RemarksOf(g)) END;
+      IF ~removes & ascii & (LEN(Source.Bytes(f)) < 4000) THEN IF Spliced(s, f) # Decoded(Source.Bytes(g)) THEN Fail(name + Told(s, f), Spliced(s, f), Decoded(Source.Bytes(g))) END END;
+      INC(fine);
+      IF folder # "" THEN INC(written); ASSERT(Files.Replace(folder + "/" + Text.FromInt(written) + ".ob", Source.Bytes(g), report) = 0); Print(Text.FromInt(written) + "\t" + name) END
+    END
+  END
+END TryRandom;
+
+PROCEDURE IsASCII(data: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(data)) & (data[i] < 128) DO INC(i) END
+RETURN i = LEN(data)
+END IsASCII;
+
+(* A file with mistakes keeps its bytes too, and gets no new mistake. *)
+PROCEDURE TryBroken(f: Source.File);
+VAR s: Judge.Script; e: Edit.Edits; g: Source.File; i, status: INTEGER; removes: BOOLEAN;
+BEGIN
+  Draw(f, s); IF s.count > 2 THEN s.count := 2 END; Edit.Open(e, f); removes := FALSE;
+  FOR i := 0 TO s.count - 1 DO Make(e, s.kind[i], s.node[i], s.text[i]); removes := removes OR (s.kind[i] = Judge.Remove) END;
+  g := f; status := Edit.Apply(e, g); INC(done); INC(results[status]); ASSERT(Source.MistakeCount(g) <= Source.MistakeCount(f));
+  IF status # Edit.Ok THEN ASSERT(Source.Bytes(g) = Source.Bytes(f))
+  ELSE INC(fine); IF ~removes & (Spliced(s, f) # Decoded(Source.Bytes(g))) THEN Fail(Told(s, f), Spliced(s, f), Decoded(Source.Bytes(g))) END END
+END TryBroken;
+
+(* The sample without some of its words. *)
+PROCEDURE Broken(count: INTEGER);
+VAR f, g: Source.File; i, k, at: INTEGER; t: T.Token; text: STRING;
+BEGIN
+  ASSERT(Source.Parse(Cases.Sample(), f) = Source.Ok);
+  FOR i := 1 TO count DO
+    g := f;
+    FOR k := 0 TO Below(3) DO
+      REPEAT at := Below(Source.TokenCount(g)); Source.GetToken(g, at, t) UNTIL ~T.IsAside(t.kind); text := Decoded(Source.Bytes(g));
+      at := Source.Parse(Text.Encode(Judge.Shown(g, 0, t.start) + Judge.Shown(g, t.start + t.count, LEN(text))), g)
+    END;
+    FOR k := 1 TO 5 DO TryBroken(g) END
+  END
+END Broken;
+
+PROCEDURE Rounds(text: BYTES; name: STRING; count: INTEGER);
+VAR f: Source.File; i: INTEGER;
+BEGIN
+  IF Source.Parse(text, f) = Source.Ok THEN
+    FOR i := 1 TO count DO TryRandom(f, name, IsASCII(text)); IF IsASCII(text) THEN TryOperand(f) END END
+  END
+END Rounds;
+
+PROCEDURE OnFiles;
+VAR word: STRING; seed, count, at, i: INTEGER; text: BYTES; report: Files.Report;
+BEGIN
+  ASSERT((Process.Argument(1, word) = 0) & (Text.ParseInt(word, seed, at) = 0)); ASSERT((Process.Argument(2, word) = 0) & (Text.ParseInt(word, count, at) = 0));
+  ASSERT(Process.Argument(3, folder) = 0); Random.Seed(random, seed);
+  FOR i := 4 TO Process.ArgumentCount() - 1 DO ASSERT((Process.Argument(i, word) = 0) & (Files.ReadAll(word, 100000000, text, report) = 0)); Rounds(text, word, count) END
+END OnFiles;
+
+(* ---- Time ---- *)
+
+(* A module with count procedures of some lines. In each one a comment, a statement, an operand and a name change: four edits. *)
+PROCEDURE Long(count: INTEGER): BYTES;
+VAR text: BYTES; i: INTEGER;
+BEGIN
+  text := BYTES("MODULE M;\n"::bytes);
+  FOR i := 1 TO count DO text := text + BYTES("\n(* Counts. *)\nPROCEDURE P;\nVAR a, b, c: INTEGER;\nBEGIN\n  a := b * 2 + c;\n  b := a\nEND P;\n"::bytes) END;
+  text := text + BYTES("END M.\n"::bytes)
+RETURN text
+END Long;
+
+PROCEDURE Many(f: Source.File; times: INTEGER; clock: Time.Clock): INTEGER;
+VAR start: Time.Instant; time: Time.Duration; e: Edit.Edits; n, child, last: Source.Node; w: Source.Walker; g: Source.File; i: INTEGER;
+BEGIN
+  Time.Now(clock, start);
+  FOR i := 1 TO times DO
+    Edit.Open(e, f); Source.Root(f, n); Source.Walk(n, w);
+    WHILE Source.Step(w, n) DO
+      IF Source.Kind(n) = Source.Procedure THEN Edit.Before(e, n, "(* New. *)\n")
+      ELSIF (Source.Kind(n) = Source.VariableList) & Source.First(n, child) & Source.Next(child) THEN Edit.Remove(e, child)
+      ELSIF Source.Kind(n) = Source.Integer THEN Edit.Replace(e, n, "(3 + 4)")
+      ELSIF (Source.Kind(n) = Source.Statements) & Source.First(n, last) & Source.Next(last) THEN Edit.Remove(e, last) END
+    END;
+    ASSERT(Edit.Apply(e, g) = Edit.Ok)
+  END;
+  ASSERT(Time.Since(clock, start, time))
+RETURN Time.InNanoseconds(time)
+END Many;
+
+(* 6144 edits in one file take as long as 384 in each of 16 files, if the time grows with the edits and with the file but
+   not with their product: with that it would take 16 times as long. The first of three tries that is good is enough. *)
+PROCEDURE Growth;
+VAR clock: Time.Clock; tries, once, parts: INTEGER; large, small: Source.File;
+BEGIN
+  Time.System(clock); ASSERT((Source.Parse(Long(2048), large) = Source.Ok) & (Source.Parse(Long(128), small) = Source.Ok)); tries := 0;
+  REPEAT
+    INC(tries); once := Many(large, 1, clock); parts := Many(small, 16, clock);
+    Print("6144 edits in one file in " + Text.FromInt(once DIV 1000000) + " ms, as many in 16 files in " + Text.FromInt(parts DIV 1000000) + " ms")
+  UNTIL (once < 2 * parts) OR (tries = 3);
+  ASSERT(once < 2 * parts)
+END Growth;
+
+PROCEDURE Times(count: INTEGER; part: BYTES): BYTES;
+VAR text: BYTES;
+BEGIN
+  WHILE count > 0 DO IF ODD(count) THEN text := text + part END; part := part + part; count := count DIV 2 END
+RETURN text
+END Times;
+
+(* The time to remove a declaration with count comments above it, count behind it, and count headings before these. *)
+PROCEDURE Buried(count: INTEGER; clock: Time.Clock): INTEGER;
+VAR start: Time.Instant; time: Time.Duration; e: Edit.Edits; f: Source.File; n: Source.Node; text, headings: BYTES;
+BEGIN
+  headings := Times(count, BYTES("  (* A heading. *)\n\n"::bytes));
+  text := BYTES("MODULE M;\nCONST\n"::bytes) + headings + Times(count, BYTES("  (* Above. *)\n"::bytes)) + BYTES("  a = 1;"::bytes) + Times(count, BYTES(" (* After. *)"::bytes)) + BYTES("\n  b = 2;\nEND M.\n"::bytes);
+  ASSERT(Source.Parse(text, f) = Source.Ok); Named(f, "a = 1", n); Time.Now(clock, start); Edit.Open(e, f); Edit.Remove(e, n);
+  ASSERT((Edit.Apply(e, f) = Edit.Ok) & Time.Since(clock, start, time)); ASSERT(Source.Bytes(f) = BYTES("MODULE M;\nCONST\n"::bytes) + headings + BYTES("  b = 2;\nEND M.\n"::bytes))
+RETURN Time.InNanoseconds(time)
+END Buried;
+
+PROCEDURE Hostile;
+VAR clock: Time.Clock; tries: INTEGER;
+BEGIN Time.System(clock); tries := 0; WHILE Buried(4000, clock) > 40 * Buried(250, clock) DO INC(tries); ASSERT(tries <= 2) END
+END Hostile;
+
+PROCEDURE main(): INTEGER;
+VAR word: STRING; i: INTEGER;
+BEGIN
+  IF (Process.ArgumentCount() > 4) & (Process.Argument(0, word) = 0) & (word = "random") THEN OnFiles
+  ELSE
+    Cases.All(Try); ASSERT(failed = 0);            (* cases *)
+    Strangers; Growth; Hostile;
+    Random.Seed(random, 3); Rounds(Cases.Sample(), "sample", 1500); Broken(200)
+  END;
+  word := Text.FromInt(done) + " tried, " + Text.FromInt(fine) + " fine, " + Text.FromInt(failed) + " wrong, results"; FOR i := 0 TO 9 DO word := word + " " + Text.FromInt(results[i]) END;
+  Print(word); ASSERT(failed = 0)                  (* random *)
+RETURN 0
+END main;
+
+END Main.

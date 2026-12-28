@@ -1,0 +1,64 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples/exports"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/lengths"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/rename"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/argument"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/where"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/unused"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/tokens"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/tree"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/edit"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/names"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/files"
+adapter = "native"
+role = "tooling"

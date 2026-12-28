@@ -1,0 +1,43 @@
+(* Prints every number that stands in the length of an array, with its place: lengths FILE ...
+   Such a number is often a limit that nobody wrote down. *)
+MODULE Main;
+IMPORT Source, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+(* Is a node, or something around it, the length of an array? *)
+PROCEDURE IsInLength(n: Source.Node): BOOLEAN;
+VAR up: Source.Node; found: BOOLEAN;
+BEGIN
+  up := n; REPEAT found := Source.Role(up) = Source.Length UNTIL found OR ~Source.Parent(up, up)
+RETURN found
+END IsInLength;
+
+PROCEDURE Show(path: STRING; file: Source.File);
+VAR module, n, array: Source.Node; w: Source.Walker; place: Source.Position;
+BEGIN
+  Source.Root(file, module); Source.Walk(module, w);
+  WHILE Source.Step(w, n) DO
+    IF (Source.Kind(n) = Source.Integer) & IsInLength(n) THEN
+      Source.Place(file, Source.Start(n), place); array := n;
+      WHILE (Source.Kind(array) # Source.ArrayType) & Source.Parent(array, array) DO END;
+      Print(path + ":" + Source.PlaceText(place) + ": " + Source.Text(n) + " in " + Source.Text(array))
+    END
+  END
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR path: STRING; text: BYTES; report: Files.Report; file: Source.File; i, result: INTEGER;
+BEGIN
+  result := ORD(Process.ArgumentCount() = 0); IF result = 1 THEN Print("usage: lengths FILE ...") END;
+  FOR i := 0 TO Process.ArgumentCount() - 1 DO
+    IF (Process.Argument(i, path) # Process.Ok) OR (Files.ReadAll(path, MaxFile, text, report) # 0) THEN Print("cannot read " + path); result := 1
+    ELSIF Source.Parse(text, file) > Source.Syntax THEN Print("no memory for " + path); result := 1
+    ELSE Show(path, file) END
+  END
+RETURN result END main;
+END Main.

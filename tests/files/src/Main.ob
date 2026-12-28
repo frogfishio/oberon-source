@@ -1,0 +1,245 @@
+(* Reads every .ob file below the folders that are its arguments. The tokens must
+   join up to the file, every node must be within its parent and behind its
+   neighbour, and every comment must be found at its one owner. It prints the
+   first mistake in each file. With symbols JSON FILE ... it compares the exports of all
+   these files with JSON, the answer of oberon inspect --symbols --json. *)
+MODULE Main;
+IMPORT Source, Names := Source.Names, Managed := Bytes.Managed, Tokens := Source.Tokens, Text, Time, Process, IO, Files := IO.Files, Folders := IO.Directories, Console := IO.Console;
+
+CONST MaxFile = 100000000;
+
+VAR files, bytes, tokens, nodes, comments, faulty, scanning, parsing: INTEGER; clock: Time.Clock; quick: BOOLEAN;
+  json: STRING; symbols, wrong: INTEGER;
+
+PROCEDURE Join(data: BYTES);
+VAR s: Tokens.Scanner; t: Tokens.Token; at: INTEGER;
+BEGIN
+  at := 0; Tokens.Open(s, data);
+  WHILE Tokens.Next(s, t) DO ASSERT((t.start = at) & (t.count > 0)); INC(at, t.count); INC(tokens) END;
+  ASSERT(at = LEN(data))
+END Join;
+
+(* Each token is in a node, each node in its parent. *)
+PROCEDURE CheckNodes(f: Source.File);
+VAR w: Source.Walker; n, up, child: Source.Node; root: Source.Node; last: INTEGER; more: BOOLEAN;
+BEGIN
+  Source.Root(f, root); ASSERT(Source.Kind(root) = Source.Module); ASSERT(~Source.Parent(root, up)); Source.Walk(root, w);
+  WHILE Source.Step(w, n) DO
+    INC(nodes); last := Source.FirstToken(n) - 1; more := Source.First(n, child);
+    WHILE more DO
+      ASSERT(Source.Parent(child, up) & (Source.FirstToken(up) = Source.FirstToken(n)) & (Source.Kind(up) = Source.Kind(n)));
+      ASSERT((Source.FirstToken(child) > last) & (Source.LastToken(child) >= Source.FirstToken(child)));
+      last := Source.LastToken(child); more := Source.Next(child)
+    END;
+    ASSERT(last <= Source.LastToken(n))
+  END
+END CheckNodes;
+
+PROCEDURE CheckComments(f: Source.File);
+VAR i, where, seen: INTEGER; t: Tokens.Token; n: Source.Node; c: Source.Comments; one: Source.Comment;
+BEGIN
+  FOR i := 0 TO Source.TokenCount(f) - 1 DO
+    Source.GetToken(f, i, t);
+    IF (t.kind = Tokens.Comment) OR (t.kind = Tokens.Doc) OR (t.kind = Tokens.LineComment) THEN
+      INC(comments); ASSERT(Source.Owner(f, t.start, n, where)); seen := 0;
+      IF where # Source.Inside THEN
+        Source.OpenComments(c, n, where); WHILE Source.NextComment(c, one) DO IF one.start = t.start THEN INC(seen) END END;
+        ASSERT(seen = 1)
+      END
+    END
+  END
+END CheckComments;
+
+PROCEDURE Check(path: STRING);
+VAR data: BYTES; report: Files.Report; start: Time.Instant; time: Time.Duration; f: Source.File; m: Source.Mistake; status: INTEGER;
+BEGIN
+  ASSERT(Files.ReadAll(path, MaxFile, data, report) = IO.Ok); INC(files); INC(bytes, LEN(data));
+  Time.Now(clock, start); Join(data); ASSERT(Time.Since(clock, start, time)); INC(scanning, Time.InNanoseconds(time));
+  Time.Now(clock, start); status := Source.Parse(data, f); ASSERT(Time.Since(clock, start, time)); INC(parsing, Time.InNanoseconds(time));
+  ASSERT((status = Source.Ok) OR (status = Source.Syntax)); ASSERT(Source.Bytes(f) = data);
+  IF ~quick THEN CheckNodes(f); CheckComments(f) END;
+  IF status # Source.Ok THEN
+    INC(faulty); Source.GetMistake(f, 0, m);
+    ASSERT(Console.PrintLine(path + ":" + Source.PlaceText(m.place) + ": " + Source.Explain(m) + " (" +
+      Text.FromInt(Source.MistakeCount(f)) + ")") = IO.Ok)
+  END
+END Check;
+
+(* ---- Exports ----
+   The answer of oberon inspect --symbols --json has an entry for each export of all modules. Each must be a declaration here,
+   with the same place, kind, comment and text, and each export here must have its entry. Blanks do not count. *)
+
+(* A text as JSON has it, without blanks. *)
+PROCEDURE Quoted(s: STRING): STRING;
+VAR a, b: STRING;
+BEGIN
+  ASSERT(Text.Replace(s, "\\", "\\\\", a)); ASSERT(Text.Replace(a, "\"", "\\\"", b)); ASSERT(Text.Replace(b, "\n", "\\n", a));
+  ASSERT(Text.Replace(a, "\t", "\\t", b)); ASSERT(Text.Replace(b, "\r", "\\r", a)); ASSERT(Text.Replace(a, " ", "", b))
+RETURN b
+END Quoted;
+
+(* Tokens without blanks and comments. *)
+PROCEDURE TokensOf(f: Source.File; from, to: INTEGER): STRING;
+VAR s: STRING; i, k, used, at: INTEGER; t: Tokens.Token; text, data: BYTES; block: ARRAY 200000 OF BYTE;
+BEGIN
+  text := Source.Bytes(f); used := 0; at := 0;
+  FOR i := from TO to DO
+    Source.GetToken(f, i, t); IF ~Tokens.IsAside(t.kind) THEN FOR k := t.start TO t.start + t.count - 1 DO block[used] := text[k]; INC(used) END END
+  END;
+  ASSERT((Managed.Freeze(block, used, data) = Managed.Ok) & (Text.Decode(data, s, at) = 0))
+RETURN s
+END TokensOf;
+
+
+(* A type as another module sees it: a record with its exported fields alone, and without the name of its base, as inspect has it. *)
+PROCEDURE Visible(f: Source.File; type: Source.Node): STRING;
+VAR s, names: STRING; w: Source.Walker; n, list, item: Source.Node; more, inner: BOOLEAN; at: INTEGER;
+BEGIN
+  IF Source.Kind(type) = Source.RecordType THEN
+    s := ""; more := Source.First(type, list);
+    WHILE more DO
+      IF Source.Kind(list) = Source.FieldList THEN
+        names := ""; inner := Source.First(list, item);
+        WHILE inner DO
+          IF Source.IsExported(item) THEN IF names # "" THEN names := names + "," END; names := names + Source.NameOf(item) END; inner := Source.Next(item)
+        END;
+        IF names # "" THEN ASSERT(Source.Child(list, Source.TypeOf, item)); IF s # "" THEN s := s + ";" END; s := s + names + ":" + Visible(f, item) END
+      END;
+      more := Source.Next(list)
+    END;
+    s := "RECORD" + s + "END"
+  ELSE
+    s := ""; at := Source.FirstToken(type); Source.Walk(type, w);
+    WHILE Source.Step(w, n) DO
+      IF Source.Kind(n) = Source.RecordType THEN s := s + TokensOf(f, at, Source.FirstToken(n) - 1) + Visible(f, n); at := Source.LastToken(n) + 1; Source.Skip(w) END
+    END;
+    s := s + TokensOf(f, at, Source.LastToken(type))
+  END
+RETURN s
+END Visible;
+
+(* The heading of an export, and what it is. *)
+PROCEDURE Heading(f: Source.File; n: Source.Node; VAR kind: STRING): STRING;
+VAR up, next: Source.Node; s: STRING;
+BEGIN
+  ASSERT(Source.Parent(n, up)); s := Source.NameOf(n); next := n;
+  CASE Source.Kind(up) OF
+    Source.Constant: kind := "constant"; ASSERT(Source.Child(up, Source.Value, next)); s := s + "=" + Visible(f, next)
+  | Source.TypeDeclaration: kind := "type"; ASSERT(Source.Child(up, Source.TypeOf, next)); s := s + "=" + Visible(f, next)
+  | Source.VariableList: kind := "variable"; ASSERT(Source.Child(up, Source.TypeOf, next)); s := s + ":" + Visible(f, next)
+  | Source.Procedure, Source.Foreign:
+    kind := "procedure"; WHILE Source.Next(next) & ((Source.Kind(next) = Source.Signature) OR (Source.Role(next) = Source.LinkName)) DO
+      IF Source.Kind(next) = Source.Signature THEN s := s + Visible(f, next) ELSE s := s + "[" + Visible(f, next) + "]" END
+    END
+  END
+RETURN s
+END Heading;
+
+PROCEDURE IsExport(n: Source.Node): BOOLEAN;
+VAR up: Source.Node;
+BEGIN
+  RETURN (Source.Kind(n) = Source.Definition) & Source.IsExported(n) & Source.Parent(n, up) & (Source.Kind(up) # Source.FieldList)
+END IsExport;
+
+PROCEDURE ModuleOf(f: Source.File): STRING;
+VAR root: Source.Node;
+BEGIN Source.Root(f, root)
+RETURN Source.NameOf(root)
+END ModuleOf;
+
+(* The text behind a word of an entry, up to another one. *)
+PROCEDURE Part(entry, from, to: STRING): STRING;
+VAR before, rest, value: STRING;
+BEGIN ASSERT(Text.Cut(entry, from, before, rest) & Text.Cut(rest, to, value, before))
+RETURN value
+END Part;
+
+(* An entry and the declaration at its byte. *)
+PROCEDURE CheckEntry(entry: STRING; names: Names.Names; paths: ARRAY OF STRING): BOOLEAN;
+VAR name, short, file, kind, said, mine, doc: STRING; f: Source.File; n, declaration: Source.Node; i, byte, at, number, line: INTEGER; place: Source.Position; found: BOOLEAN;
+BEGIN
+  name := Part(entry, "\"name\":\"", "\""); ASSERT(Text.Cut(Part(entry, "\"source\":\"", "\""), "/src/", short, file)); i := 0; found := FALSE;
+  WHILE ~found & (i < Names.FileCount(names)) DO
+    IF Text.EndsWith(paths[i], "/src/" + file) THEN Names.GetFile(names, i, f); found := Text.StartsWith(name, ModuleOf(f) + ".") & (Text.Count(name, ".") = Text.Count(ModuleOf(f), ".") + 1) END; INC(i)
+  END;
+  IF found THEN
+    INC(symbols); ASSERT(Text.ParseInt(Part(entry, "\"byte\":", ","), byte, at) = 0); mine := "nothing exported"; kind := ""; line := 0; doc := "";
+    IF Source.NodeAt(f, byte, n) & (Source.Start(n) = byte) & IsExport(n) & Names.Declaration(names, n, number, declaration) & (number = i - 1) & (Source.Number(declaration) = Source.Number(n)) THEN
+      mine := Quoted(Heading(f, n, kind)); Source.Place(f, byte, place); line := place.line; doc := Quoted(Source.Doc(n))
+    END;
+    ASSERT(Text.Replace(Part(entry, "\"declaration\":\"", "\",\"doc\":"), " ", "", said) & Text.Replace(said, ";END", "END", said));
+    IF (mine # said) OR (kind # Part(entry, "\"kind\":\"", "\"")) OR (Text.FromInt(line) # Part(entry, "\"line\":", ",")) OR (name # ModuleOf(f) + "." + Source.NameOf(n)) THEN
+      INC(wrong); ASSERT(Console.PrintLine(name + "\n  inspect: " + said + "\n  here:    " + mine) = IO.Ok)
+    ELSE
+      ASSERT(Text.Replace(Part(entry, "\"doc\":\"", "\",\"kind\":"), " ", "", said));
+      IF doc # said THEN INC(wrong); ASSERT(Console.PrintLine(name + "\n  its comment in inspect: " + said + "\n  here: " + doc) = IO.Ok) END
+    END
+  END
+RETURN found
+END CheckEntry;
+
+(* What another module declares can only be used if it is exported there. *)
+PROCEDURE CheckUses(names: Names.Names; number: INTEGER; VAR exports, uses: INTEGER);
+VAR f, g: Source.File; n, d: Source.Node; w: Source.Walker; to: INTEGER;
+BEGIN
+  Names.GetFile(names, number, f); Source.Root(f, n); Source.Walk(n, w);
+  WHILE Source.Step(w, n) DO
+    IF IsExport(n) THEN INC(exports) END;
+    IF Names.Declaration(names, n, to, d) & (to # number) & (Source.Kind(d) = Source.Definition) THEN
+      Names.GetFile(names, to, g);
+      IF ModuleOf(f) # ModuleOf(g) THEN
+        INC(uses); IF ~Source.IsExported(d) THEN INC(wrong); ASSERT(Console.PrintLine(ModuleOf(f) + " uses " + ModuleOf(g) + "." + Source.NameOf(d) + ", which is private") = IO.Ok) END
+      END
+    ELSIF (Names.Meaning(names, n) = Names.Missing) OR (Names.Meaning(names, n) = Names.Ambiguous) THEN
+      INC(wrong); ASSERT(Console.PrintLine(ModuleOf(f) + ": " + Source.NameOf(n) + " is Missing or Ambiguous") = IO.Ok)
+    END
+  END
+END CheckUses;
+
+(* symbols FILE FILE ...: the answer of inspect, and all files that it is about. *)
+PROCEDURE CompareSymbols;
+VAR paths: ARRAY 600 OF STRING; names: Names.Names; f: Source.File; data: BYTES; report: Files.Report; i, exports, uses, others: INTEGER; entry: STRING; entries: Text.Scanner;
+BEGIN
+  Names.Open(names); exports := 0; uses := 0; others := 0;
+  FOR i := 2 TO Process.ArgumentCount() - 1 DO
+    ASSERT((Process.Argument(i, paths[i - 2]) = Process.Ok) & (Files.ReadAll(paths[i - 2], MaxFile, data, report) = IO.Ok));
+    ASSERT((Source.Parse(data, f) = Source.Ok) & (Names.Add(names, f, paths[i - 2]) = Names.Ok))
+  END;
+  ASSERT(Names.Resolve(names) = Names.Ok); ASSERT(Text.Fields(json, "{\"byte\":", entries) & Text.NextField(entries, entry));
+  WHILE Text.NextField(entries, entry) DO IF ~CheckEntry("\"byte\":" + entry, names, paths) THEN INC(others) END END;
+  FOR i := 0 TO Names.FileCount(names) - 1 DO CheckUses(names, i, exports, uses) END; files := Names.FileCount(names); Names.Close(names);
+  ASSERT(Console.PrintLine(Text.FromInt(files) + " files, " + Text.FromInt(symbols) + " exports in inspect and " + Text.FromInt(exports) + " here, " + Text.FromInt(uses) + " uses from other modules, " +
+    Text.FromInt(others) + " exports of other files; " + Text.FromInt(wrong) + " wrong") = IO.Ok);
+  ASSERT((exports = symbols) & (wrong = 0) & (symbols > 0))
+END CompareSymbols;
+
+PROCEDURE Visit(root: STRING);
+VAR c: Folders.Cursor; e: Folders.Entry; limits: Folders.Limits;
+BEGIN
+  limits.maxDepth := 100; limits.maxEntries := 10000000; limits.maxPathBytes := 100000;
+  ASSERT(Folders.Walk(c, root, limits) = IO.Ok);
+  WHILE Folders.Next(c, e) DO
+    IF Text.StartsWith(e.name, ".") OR (e.name = "target") THEN Folders.SkipChildren(c)
+    ELSIF (e.kind = Folders.Regular) & Text.EndsWith(e.name, ".ob") THEN
+      Check(root + "/" + e.relative)
+    END
+  END;
+  ASSERT(Folders.Status(c) = IO.End); ASSERT(Folders.Close(c) = IO.Ok)
+END Visit;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER; root: STRING; report: Files.Report;
+BEGIN
+  Time.System(clock);
+  IF (Process.ArgumentCount() > 2) & (Process.Argument(0, root) = Process.Ok) & (root = "symbols") THEN
+    ASSERT((Process.Argument(1, root) = Process.Ok) & (Files.ReadText(root, MaxFile, json, report) = IO.Ok)); CompareSymbols
+  ELSE
+  FOR i := 0 TO Process.ArgumentCount() - 1 DO
+    ASSERT(Process.Argument(i, root) = Process.Ok); IF root = "quick" THEN quick := TRUE ELSE Visit(root) END
+  END;
+  ASSERT(Console.PrintLine(Text.FromInt(files) + " files, " + Text.FromInt(bytes) + " bytes, " + Text.FromInt(tokens) + " tokens, " +
+    Text.FromInt(nodes) + " nodes, " + Text.FromInt(comments) + " comments, " + Text.FromInt(faulty) + " files with a mistake; scanned in " +
+    Text.FromInt(scanning DIV 1000000) + " ms, parsed in " + Text.FromInt(parsing DIV 1000000) + " ms") = IO.Ok)
+  END
+RETURN ORD(files = 0) END main;
+END Main.

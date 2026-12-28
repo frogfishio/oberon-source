@@ -1,0 +1,46 @@
+(* Prints the exported procedures of a module with their comments and their parameters: exports FILE *)
+MODULE Main;
+IMPORT Source, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+(* The name with its parameters and its result. *)
+PROCEDURE Heading(procedure: Source.Node): STRING;
+VAR next: Source.Node; head: STRING;
+BEGIN
+  head := Source.NameOf(procedure);
+  IF Source.Child(procedure, Source.Naming, next) & Source.Next(next) & (Source.Kind(next) = Source.Signature) THEN head := head + Source.Text(next) END
+RETURN head
+END Heading;
+
+PROCEDURE Show(file: Source.File);
+VAR module, part: Source.Node; more: BOOLEAN;
+BEGIN
+  Source.Root(file, module); Print("MODULE " + Source.NameOf(module)); more := Source.First(module, part);
+  WHILE more DO
+    IF ((Source.Kind(part) = Source.Procedure) OR (Source.Kind(part) = Source.Foreign)) & Source.IsExported(part) THEN
+      Print(""); IF Source.Doc(part) # "" THEN Print(Source.Doc(part)) END; Print(Heading(part))
+    END;
+    more := Source.Next(part)
+  END
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR path: STRING; text: BYTES; report: Files.Report; file: Source.File; m: Source.Mistake; i, result: INTEGER;
+BEGIN
+  result := 1;
+  IF (Process.ArgumentCount() # 1) OR (Process.Argument(0, path) # Process.Ok) THEN Print("usage: exports FILE")
+  ELSIF Files.ReadAll(path, MaxFile, text, report) # 0 THEN Print("cannot read " + path)
+  ELSIF Source.Parse(text, file) > Source.Syntax THEN Print("no memory for " + path)
+  ELSE
+    FOR i := 0 TO Source.MistakeCount(file) - 1 DO
+      Source.GetMistake(file, i, m); Print(path + ":" + Source.PlaceText(m.place) + ": " + Source.Explain(m))
+    END;
+    Show(file); result := ORD(Source.MistakeCount(file) > 0)
+  END
+RETURN result END main;
+END Main.

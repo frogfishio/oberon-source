@@ -1,0 +1,275 @@
+MODULE Source;
+(* Comments and the nodes they belong to. A comment belongs to one node, and
+   only to a declaration, a section, a statement, a branch or the module:
+   behind it, if something ends on the line where the comment starts; before
+   it, if it stands above something without an empty line between them; and
+   inside the smallest one around it in every other case. *)
+IMPORT T := Source.Tokens;
+
+CONST
+  (* Where a comment is. *)
+  (** Of a comment: right above the node, without an empty line between them. *)
+  Above* = 121;
+  (** Of a comment: behind the node, on the line where it ends. *)
+  After* = 122;
+  (** Of a comment: in the node, and not Above or After a smaller one in it. *)
+  Inside* = 123;
+  (** For OpenComments: all comments in a node, those of the nodes inside it too. *)
+  Every* = 124;
+
+TYPE
+  (** A comment. kind is Comment, Doc or LineComment of Source.Tokens, start and count are its bytes, and text has its signs too.
+      owner is the number of the node that it belongs to, for GetNode, and where is Above, After or Inside. *)
+  Comment* = RECORD
+    kind*: INTEGER;
+    start*, count*: INTEGER;
+    text*: STRING;
+    owner*, where*: INTEGER
+  END;
+
+  (* The blanks and comments between two tokens that count. *)
+  Gap = RECORD
+    before, behind: INTEGER;       (* These tokens, or -1 and the number of tokens. *)
+    sameLine: INTEGER;             (* The comments up to this token are on the line where before ends. *)
+    close: INTEGER;                (* Those from this one on have no empty line between them and behind. *)
+    after, above, inside: INTEGER  (* The owners. *)
+  END;
+
+  (** The comments of a node, one by one: see OpenComments. *)
+  Comments* = RECORD
+    node: Node; where: INTEGER;
+    at, end: INTEGER;              (* Tokens: the next one, and the last. *)
+    gap: Gap;
+    child: INTEGER;                (* For Inside and Every: the next owner in the node. *)
+    from: INTEGER                  (* For Every: the owner around the next gap is this one or around it, unless another one starts before that. *)
+  END;
+
+PROCEDURE CanOwn(kind: INTEGER): BOOLEAN;
+RETURN (kind >= Imports) & (kind <= VariableList) OR (kind = Module) OR (kind = Procedure) OR (kind = Foreign) OR (kind = ParameterList) OR
+  (kind = FieldList) OR (kind >= Assignment) & (kind <= For)
+END CanOwn;
+
+PROCEDURE IsComment(kind: INTEGER): BOOLEAN;
+RETURN (kind = T.Comment) OR (kind = T.Doc) OR (kind = T.LineComment)
+END IsComment;
+
+(* Line breaks in a token. More than two are not counted. *)
+PROCEDURE Breaks(f: File; i: INTEGER): INTEGER;
+VAR at, end, count, b: INTEGER;
+BEGIN
+  at := TokenStart(f, i); end := TokenStart(f, i + 1); count := 0;
+  WHILE (at < end) & (count < 2) DO   (* LIMITS.md#small-steps *)
+    b := f.text[at]; INC(at); IF (b = 10) OR (b = 13) & ((at = end) OR (f.text[at] # 10)) THEN INC(count) END
+  END
+RETURN count
+END Breaks;
+
+(* The largest owner that starts with a token. node is any node that has it. *)
+PROCEDURE StartingWith(f: File; token, node: INTEGER): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := Nothing;
+  WHILE (node # Nothing) & (FirstTokenOf(f, node) = token) DO
+    IF CanOwn(KindOf(f, node)) THEN result := node END; node := ParentOf(f, node)
+  END
+RETURN result
+END StartingWith;
+
+(* The smallest owner that ends with a token, or with the one before it if that is a separator. *)
+PROCEDURE EndingWith(f: File; token: INTEGER): INTEGER;
+VAR node, kind: INTEGER;
+BEGIN
+  kind := TokenKind(f, token); IF (kind = T.Semicolon) OR (kind = T.Comma) OR (kind = T.Bar) THEN token := Before(f, token) END;
+  node := Nothing; IF token >= 0 THEN node := Reaching(f, token) END;
+  WHILE (node # Nothing) & ~CanOwn(KindOf(f, node)) & (LastTokenOf(f, node) = token) DO node := ParentOf(f, node) END;
+  IF (node # Nothing) & (LastTokenOf(f, node) # token) THEN node := Nothing END
+RETURN node
+END EndingWith;
+
+(* The smallest owner that has the tokens on both sides of a gap. node is any node in it, or around the first of them. What has
+   the tokens beside the last gap in it leads to the owner for that one, without a look at all that is between. *)
+PROCEDURE InsideOf(f: File; before, behind, node: INTEGER; last: Gap): INTEGER;
+BEGIN
+  IF (before < 0) OR (behind >= f.tokens) THEN node := Nothing END;
+  WHILE (node # Nothing) & (~CanOwn(KindOf(f, node)) OR (LastTokenOf(f, node) < behind)) DO
+    IF (node < last.inside) & (FirstTokenOf(f, node) <= last.before) & (LastTokenOf(f, node) >= last.behind) THEN node := last.inside
+    ELSE node := ParentOf(f, node) END
+  END;
+  IF node = Nothing THEN node := f.nodes - 1 END
+RETURN node
+END InsideOf;
+
+(* The blanks and comments from one token that counts to the next are a gap. All its comments that come after what is in
+   front of it have one owner, and so have all that stand above what is behind it, and all others. So they are found
+   once for a gap, however many comments it has. This finds the first of these owners, and leaves the others to the callers: to find
+   them from the token alone takes a time that grows with the depth. *)
+PROCEDURE SetGap(f: File; i: INTEGER; VAR g: Gap);
+BEGIN
+  g.before := i - 1; WHILE (g.before >= 0) & T.IsAside(TokenKind(f, g.before)) DO DEC(g.before) END;
+  g.behind := i; WHILE (g.behind < f.tokens) & T.IsAside(TokenKind(f, g.behind)) DO INC(g.behind) END;
+  (* Comments start on the line where the token before the gap ends, up to the first one with a line break in it. *)
+  g.sameLine := g.before; IF g.before >= 0 THEN g.sameLine := g.before + 1; WHILE (g.sameLine < g.behind) & (Breaks(f, g.sameLine) = 0) DO INC(g.sameLine) END END;
+  (* Up to the last empty line. *)
+  g.close := f.tokens;
+  IF g.behind < f.tokens THEN g.close := g.behind; WHILE (g.close - 1 > g.before) & (IsComment(TokenKind(f, g.close - 1)) OR (Breaks(f, g.close - 1) < 2)) DO DEC(g.close) END END;   (* LIMITS.md#small-steps *)
+  g.after := Nothing; IF g.before >= 0 THEN g.after := EndingWith(f, g.before) END;
+  g.above := Nothing; g.inside := Nothing
+END SetGap;
+
+(* The owner of the comment that is token i, and where it is. g is its gap. *)
+PROCEDURE FindOwner(g: Gap; i: INTEGER; VAR where: INTEGER): INTEGER;
+VAR node: INTEGER;
+BEGIN
+  IF i <= g.sameLine THEN node := g.after; where := After ELSIF i >= g.close THEN node := g.above; where := Above ELSE node := Nothing END;
+  IF node = Nothing THEN node := g.inside; where := Inside END
+RETURN node
+END FindOwner;
+
+(** The node to which the comment around a byte belongs, and whether it is Above, After or Inside it. FALSE if there is no
+    comment. For many comments OpenComments with Every is quicker: this looks at all that stand beside it each time. *)
+PROCEDURE Owner*(f: File; byte: INTEGER; VAR n: Node; VAR where: INTEGER): BOOLEAN;
+VAR i, to: INTEGER; g, none: Gap;
+BEGIN
+  Root(f, n); to := Nothing;
+  IF (byte >= 0) & (byte < f.size) THEN
+    i := TokenAt(f, byte);
+    IF IsComment(TokenKind(f, i)) THEN
+      SetGap(f, i, g); none.inside := Nothing;
+      IF g.behind < f.tokens THEN g.above := StartingWith(f, g.behind, Over(f, g.behind)) END;
+      IF g.before >= 0 THEN g.inside := InsideOf(f, g.before, g.behind, Over(f, g.before), none) ELSE g.inside := f.nodes - 1 END;
+      to := FindOwner(g, i, where)
+    END
+  END
+RETURN Go(n, to)
+END Owner;
+
+(* The next owner inside a node, in the order of the text. With deep those inside another one too, right behind it. Start with
+   top; behind the last one it is Nothing. *)
+PROCEDURE NextOwner(f: File; top: INTEGER; deep: BOOLEAN; VAR node: INTEGER);
+VAR to: INTEGER;
+BEGIN
+  deep := deep OR (node = top);
+  REPEAT
+    to := Nothing; IF deep THEN to := FirstChildOf(f, node) END;
+    WHILE (to = Nothing) & (node # top) DO to := NextOf(f, node); IF to = Nothing THEN node := ParentOf(f, node) END END;
+    node := to; deep := TRUE
+  UNTIL (node = Nothing) OR CanOwn(KindOf(f, node))
+END NextOwner;
+
+(* The next gap, and its owners. For Above and After only those that the node can be. *)
+PROCEDURE NextGap(VAR c: Comments; i: INTEGER);
+VAR last: Gap;
+BEGIN
+  last := c.gap; SetGap(c.node.file, i, c.gap);
+  IF c.where = Above THEN c.gap.above := StartingWith(c.node.file, c.gap.behind, c.node.at)
+  ELSIF c.where = Inside THEN
+    c.gap.inside := c.node.at;
+    IF FirstTokenOf(c.node.file, c.node.at) = c.gap.behind THEN c.gap.above := c.node.at
+    ELSIF (c.child # Nothing) & (FirstTokenOf(c.node.file, c.child) = c.gap.behind) THEN c.gap.above := c.child END
+  ELSIF c.where = Every THEN
+    WHILE (c.child # Nothing) & (FirstTokenOf(c.node.file, c.child) < c.gap.behind) DO c.from := c.child; NextOwner(c.node.file, c.node.at, TRUE, c.child) END;
+    IF (c.child # Nothing) & (FirstTokenOf(c.node.file, c.child) = c.gap.behind) THEN c.gap.above := c.child END;
+    c.gap.inside := InsideOf(c.node.file, c.gap.before, c.gap.behind, c.from, last); c.from := c.gap.inside
+  END
+END NextGap;
+
+(** Start to read the comments of a node: those Above, After or Inside it, or with Every all from its first token to its
+    last. For the module Inside and Every take the whole text. *)
+PROCEDURE OpenComments*(VAR c: Comments; n: Node; where: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  c.node := n; c.where := where; c.at := 0; c.end := -1; c.gap.behind := -1; c.gap.inside := Nothing; c.child := Nothing; c.from := n.at;
+  IF CanOwn(n.kind) OR (n.kind # None) & (where = Every) THEN
+    c.at := FirstTokenOf(n.file, n.at); c.end := LastTokenOf(n.file, n.at);
+    IF n.at = n.file.nodes - 1 THEN IF (where = Inside) OR (where = Every) THEN c.at := 0; c.end := n.file.tokens - 1 END END;
+    IF (where = Inside) OR (where = Every) THEN c.child := n.at END; IF where = Inside THEN NextOwner(n.file, n.at, FALSE, c.child) END;
+    IF where = Above THEN i := Before(n.file, c.at); c.end := c.at - 1; c.at := i + 1
+    ELSIF where = After THEN
+      i := Behind(n.file, c.end); c.at := c.end + 1;
+      IF (i >= 0) & ((TokenKind(n.file, i) = T.Semicolon) OR (TokenKind(n.file, i) = T.Comma) OR (TokenKind(n.file, i) = T.Bar)) THEN
+        i := Behind(n.file, i)
+      END;
+      IF i < 0 THEN i := n.file.tokens END; c.end := i - 1
+    END
+  END
+END OpenComments;
+
+(** The next comment, in the order of the text, or FALSE. *)
+PROCEDURE NextComment*(VAR c: Comments; VAR comment: Comment): BOOLEAN;
+VAR found: BOOLEAN; where, owner, i: INTEGER;
+BEGIN
+  found := FALSE;
+  WHILE (c.at <= c.end) & ~found DO
+    i := c.at; INC(c.at);
+    IF (c.where = Inside) & (c.child # Nothing) & (i >= FirstTokenOf(c.node.file, c.child)) THEN
+      (* What is inside an owner does not belong to the node around it. *)
+      IF LastTokenOf(c.node.file, c.child) >= i THEN c.at := LastTokenOf(c.node.file, c.child) + 1 ELSE c.at := i END;
+      NextOwner(c.node.file, c.node.at, FALSE, c.child)
+    ELSIF IsComment(TokenKind(c.node.file, i)) THEN
+      IF i >= c.gap.behind THEN NextGap(c, i) END;
+      owner := FindOwner(c.gap, i, where); found := (c.where = Every) OR (owner = c.node.at) & (where = c.where);
+      IF found THEN
+        comment.kind := TokenKind(c.node.file, i); comment.start := TokenStart(c.node.file, i); comment.owner := owner; comment.where := where;
+        comment.count := TokenStart(c.node.file, i + 1) - comment.start; comment.text := TokenText(c.node.file, i)
+      END
+    END
+  END
+RETURN found
+END NextComment;
+
+(** The comment with two stars right before a declaration or the name in it, as `oberon doc` shows it, or "". Empty lines
+   between them do not matter, but any other comment does. The first declaration behind CONST, TYPE or VAR has the one before
+   that word, if it has none of its own. oberon 1.3.0 leaves out the one before EXTERN, this does not. *)
+PROCEDURE Doc*(n: Node): STRING;
+VAR other: Node; result: STRING;
+
+  PROCEDURE Look(node: Node);
+  VAR i: INTEGER;
+  BEGIN
+    i := FirstTokenOf(node.file, node.at) - 1; IF (i >= 0) & (TokenKind(node.file, i) = T.Blank) THEN DEC(i) END;
+    IF (i >= 0) & (TokenKind(node.file, i) = T.Doc) THEN result := TokenText(node.file, i) END
+  END Look;
+
+  (* Is this the first declaration of a section? *)
+  PROCEDURE BehindWord(n: Node; VAR section: Node): BOOLEAN;
+  VAR item: Node; before: INTEGER; first: BOOLEAN;
+  BEGIN
+    first := Parent(n, item) & Parent(item, section) & ((section.kind = Constants) OR (section.kind = Types) OR (section.kind = Variables));
+    IF first THEN
+      before := FirstTokenOf(item.file, item.at) - 1; IF TokenKind(item.file, before) = T.Blank THEN DEC(before) END;
+      first := (before = FirstTokenOf(section.file, section.at)) &
+        ((item.kind # VariableList) OR (FirstTokenOf(n.file, n.at) = FirstTokenOf(item.file, item.at)))
+    END
+  RETURN first
+  END BehindWord;
+
+BEGIN
+  IF n.kind # None THEN
+    (* What is nearest to the name counts. *)
+    IF Child(n, Naming, other) THEN Look(other) END;
+    IF result = "" THEN Look(n) END;
+    IF (result = "") & (n.kind = Definition) & Parent(n, other) & (other.kind # VariableList) THEN Look(other) END;
+    IF (result = "") & (n.kind = Definition) & BehindWord(n, other) THEN Look(other) END
+  END
+RETURN result
+END Doc;
+
+(** The empty lines between a node with the comments above it and what is before them. *)
+PROCEDURE BlankLinesBefore*(n: Node): INTEGER;
+VAR i, at, b, lines, top: INTEGER; f: File;
+BEGIN
+  lines := 0; f := n.file;
+  IF n.kind # None THEN
+    i := FirstTokenOf(f, n.at) - 1; top := ORD(TokenKind(f, 0) = T.Mark);     (* There every line break ends an empty line. *)
+    WHILE (i >= 0) & (IsComment(TokenKind(f, i)) OR (TokenKind(f, i) = T.Blank) & (i > top) & (Breaks(f, i) < 2)) DO DEC(i) END;   (* LIMITS.md#small-steps *)
+    IF (i >= 0) & (TokenKind(f, i) = T.Blank) THEN
+      FOR at := TokenStart(f, i) TO TokenStart(f, i + 1) - 1 DO
+        b := f.text[at]; IF (b = 10) OR (b = 13) & ((at + 1 = f.size) OR (f.text[at + 1] # 10)) THEN INC(lines) END
+      END;
+      IF i > top THEN DEC(lines) END
+    END
+  END
+RETURN lines
+END BlankLinesBefore;
+
+END Source.

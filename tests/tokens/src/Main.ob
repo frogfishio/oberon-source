@@ -1,0 +1,237 @@
+(* The tokens of small texts, of every cut of them, and of random bytes.
+   With arguments it compares with the compiler instead: judge PROGRAM FOLDER SEED COUNT
+   writes modules into FOLDER and runs PROGRAM check on each. *)
+MODULE Main;
+IMPORT T := Source.Tokens, Cases, Random, Text, Process, Children := Process.Children,
+  Files := IO.Files, Console := IO.Console;
+
+VAR random: Random.State; program, folder: STRING; compared, refused, differ: INTEGER;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR one: ARRAY 1 OF BYTE; result: BYTES; i: INTEGER;
+BEGIN
+  FOR i := start TO start + count - 1 DO one[0] := data[i]; result := result + BYTES(one) END
+RETURN result
+END Part;
+
+(* The kinds, and the text of each token that is no blank. *)
+PROCEDURE Shown(text: BYTES): STRING;
+VAR s: T.Scanner; t: T.Token; result, word: STRING; at: INTEGER;
+BEGIN
+  T.Open(s, text);
+  WHILE T.Next(s, t) DO
+    IF t.kind # T.Blank THEN
+      ASSERT(Text.Decode(Part(text, t.start, t.count), word, at) = 0); result := result + Text.FromInt(t.kind - T.End) + "<" + word + ">"
+    END
+  END
+RETURN result
+END Shown;
+
+(* The tokens join up to the text, and each place is that of its byte. The result is the first token with an error, or the end. *)
+PROCEDURE Scan(text: BYTES; VAR first: T.Token);
+VAR s: T.Scanner; t: T.Token; at, line, column, b, i: INTEGER;
+BEGIN
+  T.Open(s, text); at := 0; line := 1; column := 1; first.error := T.Ok; first.kind := T.End;
+  WHILE T.Next(s, t) DO
+    ASSERT((t.start = at) & (t.count > 0));
+    ASSERT((t.place.line = line) & (t.place.column = column));
+    ASSERT((t.error = T.Ok) = (t.errorAt = -1));
+    ASSERT((t.kind # T.Bad) OR (t.error # T.Ok));
+    IF t.error # T.Ok THEN ASSERT((t.errorAt >= at) & (t.errorAt < at + t.count) & (t.errorPlace.line >= line) & (t.errorPlace.column > 0)) END;
+    IF (t.error # T.Ok) & (first.error = T.Ok) THEN first := t END;
+    FOR i := at TO at + t.count - 1 DO
+      b := text[i];
+      IF (b = 10) OR (b = 13) & ((i + 1 = LEN(text)) OR (text[i + 1] # 10)) THEN INC(line); column := 1
+      ELSIF (b # 13) & (b DIV 64 # 2) THEN INC(column) END
+    END;
+    IF t.error = T.BadUTF8 THEN line := -1 END;
+    IF (t.kind = T.Mark) THEN column := 1 END;
+    INC(at, t.count);
+    IF line < 0 THEN at := LEN(text); T.Open(s, BYTES(""::bytes)) END   (* Columns after broken UTF-8 have no rule. *)
+  END;
+  ASSERT(at = LEN(text));
+  ASSERT(~T.Next(s, t) & (t.kind = T.End) & (t.count = 0))
+END Scan;
+
+PROCEDURE Try(text: BYTES; error, line, column: INTEGER);
+VAR first: T.Token; whole: BYTES; i: INTEGER;
+BEGIN
+  whole := Cases.Wrapped(text); Scan(whole, first);
+  ASSERT(first.error = error);
+  IF error # T.Ok THEN ASSERT((first.errorPlace.line = line) & (first.errorPlace.column = column)) END;
+  FOR i := 0 TO LEN(text) DO Scan(Part(text, 0, i), first); Scan(Part(text, i, LEN(text) - i), first) END
+END Try;
+
+PROCEDURE Kinds;
+VAR k: INTEGER; s: T.Scanner; t: T.Token; text: BYTES;
+BEGIN
+  ASSERT(Shown(BYTES("Array ARRAY ARRAYS WHILE ELSIF9 IFF"::bytes)) = "7<Array>50<ARRAY>7<ARRAYS>84<WHILE>7<ELSIF9>7<IFF>");
+  ASSERT(Shown(BYTES("PROCEDURES PROCEDUREPROCEDURE x9y"::bytes)) = "7<PROCEDURES>7<PROCEDUREPROCEDURE>7<x9y>");
+  ASSERT(Shown(BYTES("0FFHa 12a 41X 1..2 1.5E+3 1.5 ."::bytes)) = "8<0FFH>7<a>8<12>7<a>10<41X>8<1>37<..>8<2>9<1.5E+3>9<1.5>36<.>");
+  ASSERT(Shown(BYTES("\"a\"\u{3A}:raw \"b\" ::raw :: x"::bytes)) = "11<\"a\">13<::raw>11<\"b\">13<::raw>13<::>7<x>");
+  ASSERT(Shown(BYTES("\"a\\\"\u{3A}:raw \"b\"::later"::bytes)) = "11<\"a\\\">13<::raw>11<\"b\">13<::later>");
+  ASSERT(Shown(BYTES("\"\"\"\n\\\"\"\"\n\"\"\"::hex"::bytes)) = "12<\"\"\"\n\\\"\"\"\n\"\"\">13<::hex>");
+  ASSERT(Shown(BYTES("@hint(a) (* b *) (** c *) (**) ! d\n!"::bytes)) = "14<@hint>40<(>7<a>41<)>4<(* b *)>5<(** c *)>5<(**)>6<! d>6<!>");
+  ASSERT(Shown(BYTES(":==:<=>=<>^|"::bytes)) = "32<:=>26<=>33<:>29<<=>31<>=>28<<>30<>>39<^>38<|>");
+  text := BYTES("\u{FEFF}x \u{FEFF}"::bytes); T.Open(s, text);
+  ASSERT(T.Next(s, t) & (t.kind = T.Mark) & (t.count = 3));
+  ASSERT(T.Next(s, t) & (t.kind = T.Name) & (t.place.column = 1) & (t.start = 3));
+  ASSERT(T.Next(s, t) & T.Next(s, t) & (t.error = T.BadCharacter) & (t.place.column = 3));
+  (* Every word and sign is read as its own kind. *)
+  FOR k := T.Hint TO T.LastKind DO
+    IF T.Spelling(k) # "" THEN ASSERT(Shown(Text.Encode(T.Spelling(k))) = Text.FromInt(k - T.End) + "<" + T.Spelling(k) + ">") END
+  END;
+  ASSERT((T.Spelling(T.Procedure) = "PROCEDURE") & (T.Spelling(T.UpTo) = "..") & (T.Spelling(-1) = "") & (T.Spelling(T.Name) = ""));
+  ASSERT(T.IsAside(T.Doc) & ~T.IsAside(T.Name) & T.IsWord(T.EndWord) & ~T.IsWord(T.Bar))
+END Kinds;
+
+(* ---- Random texts ---- *)
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(random, n, value)) RETURN value
+END Below;
+
+(* Pieces that change what the text around them means. *)
+PROCEDURE Piece(): BYTES;
+VAR result: BYTES; one: ARRAY 1 OF BYTE;
+BEGIN
+  CASE Below(34) OF
+    0, 1, 2: result := BYTES("\""::bytes)
+  | 3, 4: result := BYTES("\"\"\""::bytes)
+  | 5, 6: result := BYTES("\\"::bytes)
+  | 7: result := BYTES("::raw"::bytes)
+  | 8: result := BYTES("::cstr"::bytes)
+  | 9: result := BYTES("::"::bytes)
+  | 10, 11: result := BYTES("\n"::bytes)
+  | 12: result := BYTES("\r"::bytes)
+  | 13, 14: result := BYTES(" "::bytes)
+  | 15: result := BYTES("\t"::bytes)
+  | 16: result := BYTES("(*"::bytes)
+  | 17: result := BYTES("*)"::bytes)
+  | 18: result := BYTES("!"::bytes)
+  | 19: result := BYTES("0"::bytes)
+  | 20: result := BYTES("1"::bytes)
+  | 21: result := BYTES("D8"::bytes)
+  | 22: result := BYTES("."::bytes)
+  | 23: result := BYTES("E"::bytes)
+  | 24: result := BYTES("X"::bytes)
+  | 25: result := BYTES("H"::bytes)
+  | 26: result := BYTES("\\u{"::bytes)
+  | 27: result := BYTES("}"::bytes)
+  | 28: result := BYTES("n"::bytes)
+  | 29: result := BYTES("é"::bytes)
+  | 30: result := BYTES("-"::bytes)
+  | 31: result := BYTES("::bytes"::bytes)
+  | 32: result := BYTES("\"\"\"\n"::bytes)
+  | 33: one[0] := Below(256); result := BYTES(one)
+  END
+RETURN result
+END Piece;
+
+PROCEDURE Pieces(most: INTEGER): BYTES;
+VAR result: BYTES; i, n: INTEGER;
+BEGIN
+  n := 1 + Below(most); FOR i := 1 TO n DO result := result + Piece() END
+RETURN result
+END Pieces;
+
+PROCEDURE Noise;
+VAR i: INTEGER; first: T.Token; block: ARRAY 40 OF BYTE; k: INTEGER;
+BEGIN
+  Random.Seed(random, 41);
+  FOR i := 1 TO 20000 DO Scan(Pieces(12), first) END;
+  FOR i := 1 TO 5000 DO FOR k := 0 TO LEN(block) - 1 DO block[k] := Below(256) END; Scan(BYTES(block), first) END
+END Noise;
+
+(* ---- The compiler ---- *)
+
+PROCEDURE Slice(s: STRING; start, count: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, count, part)) RETURN part
+END Slice;
+
+(* What the compiler says about a module, from its line number on: "" if it accepts it. *)
+PROCEDURE Answer(text: BYTES): STRING;
+VAR child: Children.Child; outcome: Children.Outcome; args: ARRAY 2 OF STRING; report: Files.Report; answer: STRING; at, end: INTEGER;
+BEGIN
+  ASSERT(Files.Replace(folder + "/src/M.ob", text, report) = 0);
+  args[0] := "-c"; args[1] := "cd '" + folder + "' && PATH=$(dirname '" + program + "'):/usr/bin:/bin '" + program + "' check . --library M > out 2>&1";
+  ASSERT(Children.Start(child, "/bin/sh", args, 2) = Children.Ok);
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  IF Children.Succeeded(outcome) THEN answer := ""
+  ELSE
+    ASSERT(Files.ReadText(folder + "/out", 1000000, answer, report) = 0);
+    at := Text.Find(answer, "src/M.ob:"); ASSERT(at >= 0); answer := Slice(answer, at + 9, LEN(answer) - at - 9);
+    end := Text.Find(answer, "\n"); IF end >= 0 THEN answer := Slice(answer, 0, end) END
+  END
+RETURN answer
+END Answer;
+
+PROCEDURE Complain(text: BYTES; ours, theirs: STRING);
+VAR shown: STRING; i: INTEGER;
+BEGIN
+  INC(differ);
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF (text[i] >= 32) & (text[i] < 127) THEN shown := shown + STR(CHR(text[i])) ELSE shown := shown + "{" + Text.FromInt(text[i]) + "}" END
+  END;
+  ASSERT(Console.PrintLine(shown + "\n    ours:   " + ours + "\n    theirs: " + theirs) = 0)
+END Complain;
+
+(* The compiler stops at the first mistake of any sort. If that is one of ours,
+   we have the same at the same place. If we have one, the compiler refuses the text,
+   for that or for something before it. *)
+PROCEDURE Compare(text: BYTES);
+VAR s: T.Scanner; t: T.Token; theirs, all, place: STRING; same, lexical: BOOLEAN; e, end: INTEGER;
+BEGIN
+  theirs := Answer(text); INC(compared); IF theirs # "" THEN INC(refused) END;
+  end := Text.Find(theirs, ": "); same := FALSE; lexical := FALSE;
+  FOR e := T.BadCharacter TO T.RealRange DO
+    IF (end >= 0) & Text.StartsWith(Slice(theirs, end + 2, LEN(theirs) - end - 2), T.Describe(e)) THEN lexical := TRUE END
+  END;
+  T.Open(s, text);
+  WHILE T.Next(s, t) DO
+    IF t.error # T.Ok THEN
+      place := Text.FromInt(t.errorPlace.line) + ":" + Text.FromInt(t.errorPlace.column) + ": " + T.Describe(t.error); all := all + place + "; ";
+      same := same OR Text.StartsWith(theirs, place)
+    END
+  END;
+  IF lexical & ~same OR (all # "") & (theirs = "") THEN Complain(text, all, theirs) END
+END Compare;
+
+PROCEDURE CompareCase(text: BYTES; error, line, column: INTEGER);
+VAR theirs: STRING;
+BEGIN
+  Compare(Cases.Wrapped(text));
+  IF (error = T.Ok) & (line # Cases.Anywhere) THEN
+    theirs := Answer(Cases.Wrapped(text)); IF theirs # "" THEN Complain(text, "accepted", theirs) END
+  END
+END CompareCase;
+
+PROCEDURE Judge;
+VAR seed, count, i, at: INTEGER; word: STRING;
+BEGIN
+  ASSERT(Process.Argument(1, program) = 0); ASSERT(Process.Argument(2, folder) = 0);
+  ASSERT(Process.Argument(3, word) = 0); ASSERT(Text.ParseInt(word, seed, at) = 0);
+  ASSERT(Process.Argument(4, word) = 0); ASSERT(Text.ParseInt(word, count, at) = 0);
+  compared := 0; refused := 0; differ := 0;
+  IF count = 0 THEN Cases.Visit(CompareCase) END;
+  Random.Seed(random, seed);
+  FOR i := 1 TO count DO
+    IF i MOD 2 = 0 THEN Compare(BYTES("MODULE M;\nCONST c = \""::bytes) + Pieces(9) + BYTES("\";\nEND M.\n"::bytes))
+    ELSIF i MOD 4 = 1 THEN Compare(BYTES("MODULE M;\nCONST c = \"\"\"\n"::bytes) + Pieces(9) + BYTES("\n  \"\"\"\u{3A}:raw;\nEND M.\n"::bytes))
+    ELSE Compare(BYTES("MODULE M;\nCONST c = "::bytes) + Pieces(6) + BYTES(";\nEND M.\n"::bytes)) END
+  END;
+  ASSERT(Console.PrintLine(Text.FromInt(compared) + " compared, " + Text.FromInt(refused) + " refused by the compiler, " + Text.FromInt(differ) + " differ") = 0)
+END Judge;
+
+PROCEDURE main(): INTEGER;
+VAR word: STRING; status: INTEGER;
+BEGIN
+  status := 0;
+  IF (Process.ArgumentCount() = 5) & (Process.Argument(0, word) = 0) & (word = "judge") THEN Judge; status := ORD(differ > 0)
+  ELSE Kinds; Cases.Visit(Try); Noise END
+RETURN status
+END main;
+
+END Main.

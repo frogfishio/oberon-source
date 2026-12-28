@@ -1,0 +1,276 @@
+(* Edits and what they give. *)
+MODULE Cases;
+TYPE Visit* = PROCEDURE (before, script, wanted: STRING);
+
+(* The text before, the edits, and the text behind them. If Apply refuses: its status, the node that is to blame, and the reason. *)
+PROCEDURE All*(try: Visit);
+BEGIN
+  (* An operand must stay one operand. The text may be anything that stands alone. *)
+  try("MODULE M; BEGIN x := a * 2 END M.", "= a | b + c",
+    "8 a: outside the edits, Product is not what it was");
+  try("MODULE M; BEGIN x := a * 2 END M.", "= a | (b + c)",
+    "MODULE M; BEGIN x := (b + c) * 2 END M.");
+  try("MODULE M; BEGIN x := a - b END M.", "= b | c - d",
+    "8 b: the text does not stand in the place of the node alone");
+  try("MODULE M; BEGIN x := a - b END M.", "= a | c * d",
+    "MODULE M; BEGIN x := c * d - b END M.");
+  try("MODULE M; BEGIN x := a - b END M.", "> b |  * 2",
+    "8 b: outside the edits, Name is not what it was");
+  try("MODULE M; BEGIN x := a - b END M.", "> a |  + c",
+    "MODULE M; BEGIN x := a + c - b END M.");
+  try("MODULE M; BEGIN x := a - b END M.", "< a | c - ",
+    "8 a: outside the edits, Name is not what it was");
+  try("MODULE M; BEGIN x := a END M.", "= a | b; y := 2",
+    "8 a: the text does not stand in the place of the node alone");
+  try("MODULE M; BEGIN x := a END M.", "= a | (* b",
+    "7 a: unterminated comment");
+  try("MODULE M; BEGIN x := a (* c *) END M.", "= a | b (*",
+    "7 a: unterminated comment");
+  try("MODULE M; BEGIN xy := a END M.", "< xy | z",
+    "8 xy: a word or sign outside the edits is read as something else");
+  try("MODULE M; BEGIN xy := a END M.", "< xy | z.",
+    "8 xy: outside the edits, Field is not what it was");
+  try("MODULE M; BEGIN x.f[1] := a END M.", "= .f | .g.h",
+    "MODULE M; BEGIN x.g.h[1] := a END M.");
+  try("MODULE M; BEGIN FOR i := 0 TO 9 DO P END END M.", "> 9 |  BY 2",
+    "MODULE M; BEGIN FOR i := 0 TO 9 BY 2 DO P END END M.");
+  try("MODULE M; BEGIN FOR i := 0 TO 9 DO P END END M.", "= 9 | 8 BY 2",
+    "8 9: the text does not stand in the place of the node alone");
+  try("MODULE M; BEGIN F(a, b) END M.", "= a | c, d",
+    "MODULE M; BEGIN F(c, d, b) END M.");
+  (* Statements and declarations. *)
+  try("MODULE M; BEGIN a; b END M.", "= a | c; d",
+    "MODULE M; BEGIN c; d; b END M.");
+  try("MODULE M; BEGIN a; b END M.", "= a | ",
+    "MODULE M; BEGIN ; b END M.");
+  try("MODULE M; BEGIN IF x THEN a END END M.", "= Call@a | c ELSE d",
+    "8 a: the text does not stand in the place of the node alone");
+  try("MODULE M; BEGIN IF x THEN a END END M.", "> Branch@IF x THEN a |  ELSE d",
+    "MODULE M; BEGIN IF x THEN a ELSE d END END M.");
+  try("MODULE M; BEGIN IF x THEN a END; b END M.", "= Call@a | c END; IF y THEN d",
+    "8 a: outside the edits, If is not what it was");
+  try("MODULE M; BEGIN a; b END M.", "< a | IF x THEN  && > b |  END",
+    "8 a: outside the edits, Branch is not what it was");
+  try("MODULE M; BEGIN a END M.", "= a | b END",
+    "7 a: expected M, found \"END\"");
+  try("MODULE M;\nPROCEDURE P;\nEND P;\nEND M.", "= Definition@P | Q",
+    "7 P: expected Q, found \"P\"");
+  try("MODULE M;\nPROCEDURE P;\nEND P;\nEND M.", "= Definition@P | Q && = Name@P | Q",
+    "MODULE M;\nPROCEDURE Q;\nEND Q;\nEND M.");
+  try("MODULE M;\nPROCEDURE P(a: T);\nEND P;\nEND M.", "> Definition@P | * && < ParameterList@a: T | VAR ",
+    "MODULE M;\nPROCEDURE P*(VAR a: T);\nEND P;\nEND M.");
+  try("MODULE M;\n\n(* Old. *)\nPROCEDURE P;\nEND P;\nEND M.", "< Procedure@P | (* New. *)\nPROCEDURE Q;\nEND Q;\n\n",
+    "MODULE M;\n\n(* New. *)\nPROCEDURE Q;\nEND Q;\n\n(* Old. *)\nPROCEDURE P;\nEND P;\nEND M.");
+  try("MODULE M;\nPROCEDURE P;\nEND P; (* Old. *)\nEND M.", "> Procedure@P | ;\nPROCEDURE Q;\nEND Q",
+    "MODULE M;\nPROCEDURE P;\nEND P;\nPROCEDURE Q;\nEND Q; (* Old. *)\nEND M.");
+  (* Texts for one place come in the order of the calls. *)
+  try("MODULE M; BEGIN a; b END M.", "< b | c;  && < b | d; ",
+    "MODULE M; BEGIN a; c; d; b END M.");
+  try("MODULE M; BEGIN x[1] := 2 END M.", "< [1] | .a && > x | .b",
+    "MODULE M; BEGIN x.a.b[1] := 2 END M.");
+  try("MODULE M; BEGIN x[1] := 2 END M.", "> x | .b && < [1] | .a",
+    "MODULE M; BEGIN x.b.a[1] := 2 END M.");
+  try("MODULE M; BEGIN a; b END M.", "> a | ; e && < a | c;  && = a | d",
+    "MODULE M; BEGIN c; d; e; b END M.");
+  (* Edits that touch the same. *)
+  try("MODULE M; BEGIN x := a * 2 END M.", "= a | b && = a | c",
+    "5 a: another edit replaces or removes the same node");
+  try("MODULE M; BEGIN x := a * 2 END M.", "= a | b && = a * 2 | c",
+    "5 a: the node is inside one that another edit replaces or removes");
+  try("MODULE M; BEGIN x := a * 2 END M.", "< a | b && = a * 2 | c",
+    "5 a: the node is inside one that another edit replaces or removes");
+  try("MODULE M; BEGIN a; b END M.", "- a && - a",
+    "5 a: another edit replaces or removes the same node");
+  try("MODULE M; BEGIN a; b END M.", "- a && > a | ; c",
+    "5 a: another edit replaces or removes the same node");
+  try("MODULE M; BEGIN\n  a;\n  IF x THEN b END\nEND M.", "- If@IF x THEN b END && = x | y",
+    "5 x: the node is inside one that another edit replaces or removes");
+  try("MODULE M; VAR a: T; END M.", "- Definition@a && = T | S",
+    "5 T: the node is inside one that another edit replaces or removes");
+  (* The first, a middle and the last element, and all. *)
+  try("MODULE M; VAR a, b, c: T; END M.", "- a",
+    "MODULE M; VAR b, c: T; END M.");
+  try("MODULE M; VAR a, b, c: T; END M.", "- b",
+    "MODULE M; VAR a, c: T; END M.");
+  try("MODULE M; VAR a, b, c: T; END M.", "- c",
+    "MODULE M; VAR a, b: T; END M.");
+  try("MODULE M; VAR a, b, c: T; END M.", "- b && - c",
+    "MODULE M; VAR a: T; END M.");
+  try("MODULE M; VAR a, b, c: T; END M.", "- a && - c",
+    "MODULE M; VAR b: T; END M.");
+  try("MODULE M; VAR a, b, c: T; d: T; END M.", "- a && - b && - c",
+    "MODULE M; VAR d: T; END M.");
+  try("MODULE M; VAR a, b, c: T; END M.", "- a && - b && - c",
+    "MODULE M; END M.");
+  try("MODULE M; VAR a, b,\n  c: T; END M.", "- c",
+    "MODULE M; VAR a, b: T; END M.");
+  try("MODULE M; IMPORT A, B := C, D; END M.", "- Import@A",
+    "MODULE M; IMPORT B := C, D; END M.");
+  try("MODULE M; IMPORT A, B := C, D; END M.", "- Import@B",
+    "MODULE M; IMPORT A, D; END M.");
+  try("MODULE M; IMPORT A, B := C, D; END M.", "- Import@D",
+    "MODULE M; IMPORT A, B := C; END M.");
+  try("MODULE M;\nIMPORT A;\nEND M.", "- Import@A",
+    "MODULE M;\nEND M.");
+  try("MODULE M;\nCONST\n  a = 1;\n  b = 2;\nTYPE T = S;\nEND M.", "- Constant@a",
+    "MODULE M;\nCONST\n  b = 2;\nTYPE T = S;\nEND M.");
+  try("MODULE M;\nCONST\n  a = 1;\n  b = 2;\nTYPE T = S;\nEND M.", "- Constant@a && - Constant@b && - TypeDeclaration@T",
+    "MODULE M;\nEND M.");
+  try("MODULE M;\nPROCEDURE P(a: T; VAR b, c: T): T;\nRETURN a END P;\nEND M.", "- a: T",
+    "MODULE M;\nPROCEDURE P(VAR b, c: T): T;\nRETURN a END P;\nEND M.");
+  try("MODULE M;\nPROCEDURE P(a: T; VAR b, c: T): T;\nRETURN a END P;\nEND M.", "- VAR b, c: T",
+    "MODULE M;\nPROCEDURE P(a: T): T;\nRETURN a END P;\nEND M.");
+  try("MODULE M;\nPROCEDURE P(a: T; VAR b, c: T): T;\nRETURN 1 END P;\nEND M.", "- Definition@a && - Definition@b && - Definition@c",
+    "MODULE M;\nPROCEDURE P(): T;\nRETURN 1 END P;\nEND M.");
+  try("MODULE M; TYPE R = RECORD a, b: T; c: T END; END M.", "- Definition@b && - c: T",
+    "MODULE M; TYPE R = RECORD a: T END; END M.");
+  try("MODULE M; TYPE R = RECORD a, b: T; c: T END; END M.", "- a, b: T && - c: T",
+    "MODULE M; TYPE R = RECORD END; END M.");
+  try("MODULE M; VAR a: ARRAY 1, 2 OF T; END M.", "- 1",
+    "MODULE M; VAR a: ARRAY 2 OF T; END M.");
+  try("MODULE M; VAR a: ARRAY 1, 2 OF T; END M.", "- 2",
+    "MODULE M; VAR a: ARRAY 1 OF T; END M.");
+  try("MODULE M; VAR a: ARRAY 1, 2 OF T; END M.", "- 1 && - 2",
+    "7 1: open arrays require a formal parameter");
+  try("MODULE M; BEGIN P(a, b); s := {1, 2 .. 3}; a[1, 2] := 3 END M.", "- a && - 1 && - Index@[1, 2]",
+    "8 [1, 2]: outside the edits, Name is not what it was");
+  try("MODULE M; BEGIN P(a, b); s := {1, 2 .. 3} END M.", "- a && - b && - 1 && - 2 .. 3",
+    "MODULE M; BEGIN P(); s := {} END M.");
+  try("MODULE M; BEGIN a[1, 2] := 3 END M.", "- 2",
+    "MODULE M; BEGIN a[1] := 3 END M.");
+  try("MODULE M; BEGIN a[1, 2] := 3 END M.", "- 1 && - 2",
+    "7 1: expected expression, found \"]\"");
+  try("MODULE M; BEGIN CASE x OF 1, 2: a | 3: b END END M.", "- 2 && - 3: b",
+    "MODULE M; BEGIN CASE x OF 1: a END END M.");
+  try("MODULE M; BEGIN CASE x OF 1, 2: a | 3: b END END M.", "- 1, 2: a",
+    "MODULE M; BEGIN CASE x OF 3: b END END M.");
+  try("MODULE M; BEGIN CASE x OF 1, 2: a | 3: b END END M.", "- 1, 2: a && - 3: b",
+    "MODULE M; BEGIN CASE x OF END END M.");
+  try("MODULE M; BEGIN CASE x OF 1, 2: a | 3: b END END M.", "- 3",
+    "7 3: expected a CASE literal or named constant");
+  try("MODULE M; BEGIN IF x THEN a ELSIF y THEN b ELSE c END END M.", "- ELSIF y THEN b && - Else@ELSE c",
+    "MODULE M; BEGIN IF x THEN a END END M.");
+  try("MODULE M; BEGIN IF x THEN a ELSIF y THEN b END END M.", "- IF x THEN a",
+    "7 IF x THEN a: expected END, found \"ELSIF\"");
+  try("MODULE M; BEGIN IF x THEN a END; WHILE y DO b; c END END M.", "- Call@a && - Call@b && - Call@c",
+    "MODULE M; BEGIN IF x THEN END; WHILE y DO END END M.");
+  try("MODULE M; BEGIN a; b; END M.", "- b",
+    "MODULE M; BEGIN a; END M.");
+  try("MODULE M; BEGIN a;; b END M.", "- b",
+    "MODULE M; BEGIN a; END M.");
+  try("MODULE M;\nPROCEDURE P;\nBEGIN\n  a;\n  b\nEND P;\nEND M.", "- a && - b",
+    "MODULE M;\nPROCEDURE P;\nEND P;\nEND M.");
+  try("MODULE M;\nPROCEDURE P(): T;\nBEGIN\n  a\nRETURN b END P;\nBEGIN\n  c\nEND M.", "- a && - c",
+    "MODULE M;\nPROCEDURE P(): T;\nRETURN b END P;\nEND M.");
+  try("MODULE M;\n@hint(a.b; c = 1; d = [1, 2])\nPROCEDURE P; END P;\nEND M.", "- HintField@c && - 2",
+    "MODULE M;\n@hint(a.b; d = [1])\nPROCEDURE P; END P;\nEND M.");
+  try("MODULE M;\n@hint(a.b; c = 1; d = [1, 2])\nPROCEDURE P; END P;\nEND M.", "- HintField@c && - HintField@d",
+    "MODULE M;\n@hint(a.b)\nPROCEDURE P; END P;\nEND M.");
+  try("MODULE M;\n@hint(a.b; c = 1; d = [1, 2])\nPROCEDURE P; END P;\nEND M.", "- Hint@a.b",
+    "MODULE M;\nPROCEDURE P; END P;\nEND M.");
+  try("MODULE M; BEGIN x := a * 2 END M.", "- a",
+    "7 a: expected expression, found \"*\"");
+  try("MODULE M; BEGIN x := a - b END M.", "- a",
+    "8 a: outside the edits, Name is not what it was");
+  try("MODULE M; BEGIN CASE x OF\"a\":P|\"b\":Q END END M.", "- \"a\":P",
+    "MODULE M; BEGIN CASE x OF\"b\":Q END END M.");
+  try("MODULE M; BEGIN IF x THEN(* c *)a(* d *)END END M.", "- Call@a",
+    "MODULE M; BEGIN IF x THEN(* c *)END END M.");
+  (* Comments and lines. *)
+  try("MODULE M;\nCONST\n  (* Sizes. *)\n\n  (* The longest name. *)\n  Longest = 40;    (* As in C. *)\n  Shortest = 1;\nEND M.", "- Constant@Longest",
+    "MODULE M;\nCONST\n  (* Sizes. *)\n\n  Shortest = 1;\nEND M.");
+  try("MODULE M;\nCONST\n  (* Sizes. *)\n\n  (* The longest name. *)\n  Longest = 40;    (* As in C. *)\nEND M.", "- Constant@Longest",
+    "MODULE M;\n  (* Sizes. *)\n\nEND M.");
+  try("MODULE M;\nBEGIN\n  a; (* one *)\n  (* two *)\n  b (* three *)\nEND M.", "- a",
+    "MODULE M;\nBEGIN\n  (* two *)\n  b (* three *)\nEND M.");
+  try("MODULE M;\nBEGIN\n  a; (* one *)\n  (* two *)\n  b (* three *)\nEND M.", "- b",
+    "MODULE M;\nBEGIN\n  a (* one *)\nEND M.");
+  try("MODULE M;\nBEGIN\n  a; (* one *)\n\n  (* two *)\n\n  b\nEND M.", "- a && - b",
+    "MODULE M;\n\n  (* two *)\n\nEND M.");
+  try("MODULE M;\n\nPROCEDURE P;\nEND P;\n\n(* Q *)\nPROCEDURE Q;\nEND Q;\n\nPROCEDURE R;\nEND R;\n\nEND M.", "- Procedure@Q",
+    "MODULE M;\n\nPROCEDURE P;\nEND P;\n\nPROCEDURE R;\nEND R;\n\nEND M.");
+  try("MODULE M;\n\nPROCEDURE P;\nEND P;\n\n(* Q *)\nPROCEDURE Q;\nEND Q;\n\nPROCEDURE R;\nEND R;\n\nEND M.", "- Procedure@P && - Procedure@Q && - Procedure@R",
+    "MODULE M;\n\nEND M.");
+  try("MODULE M;\nVAR a: T; b: T; (* b *)\nEND M.", "- a: T",
+    "MODULE M;\nVAR b: T; (* b *)\nEND M.");
+  try("MODULE M;\nVAR a: T; b: T; (* b *)\nEND M.", "- b: T",
+    "MODULE M;\nVAR a: T;\nEND M.");
+  try("MODULE M;\r\nVAR\r\n  a: T;\r\n\r\n  b: T;\r\n\r\n  c: T;\r\nEND M.", "- b: T",
+    "MODULE M;\r\nVAR\r\n  a: T;\r\n\r\n  c: T;\r\nEND M.");
+  try("MODULE M;\nVAR\n  a: T; (* one\n    two *) b: T;\nEND M.", "- a: T",
+    "MODULE M;\nVAR\n  b: T;\nEND M.");
+  try("\u{feff}IMPORT A; MODULE M; END M.", "- Path@M",
+    "7 M: expected the name of the start, found \".\"");
+  (* A file with mistakes may keep them, but gets no new ones.  To repair one, replace the Error node, which has the tokens that fit nowhere. *)
+  try("MODULE M; VAR a, b T; c, d: T; END M.", "- Definition@c",
+    "MODULE M; VAR a, b T; d: T; END M.");
+  try("MODULE M; VAR a, b T; c, d: T; END M.", "= d | 1",
+    "7 d: expected identifier");
+  try("MODULE M; VAR a, b T; c, d: T; END M.", "> Definition@b | :",
+    "8 b: outside the edits, Name is not what it was");
+  try("MODULE M; VAR a T; BEGIN x := 1; y := ; z := 2 END M.", "= x | xxx && = 2 | 3",
+    "MODULE M; VAR a T; BEGIN xxx := 1; y := ; z := 3 END M.");
+  try("MODULE M; VAR a, b T; c, d: T; END M.", "= Error@T | : T",
+    "MODULE M; VAR a, b : T; c, d: T; END M.");
+  try("MODULE M; VAR a T; BEGIN x := 1; y := ; z := 2 END M.", "- z := 2",
+    "7 z := 2: expected expression, found \"END\"");
+  (* A text in front of a declaration may not make another kind of declaration of it. *)
+  try("MODULE M; CONST a = 1; END M.", "< Constant@a = 1 | TYPE  && = 1 | T",
+    "8 a = 1: outside the edits, Constants is not what it was");
+  (* Two texts may not make one comment of what is between them, not even of a blank. *)
+  try("MODULE M; VAR a: T; PROCEDURE P; END P; END M.", "> Variables@VAR a: T; |  (* one && < Procedure@P | two *) ",
+    "8 VAR a: T;: a word or sign outside the edits is read as something else")
+END All;
+
+PROCEDURE Sample*(): BYTES;
+RETURN BYTES("""
+  (** Everything at once. *)
+  MODULE M;
+  IMPORT S := SYSTEM;
+  CONST
+    c = 3; (* three *)
+    d* = -c * 2 + 1; r = 1.5; t = "a\\n"::raw; u = 0FFH;
+  TYPE
+    P = POINTER TO R;
+    R* = RECORD x*, y: INTEGER; next: P END;
+    E = RECORD (R) z: ARRAY c, 2 OF REAL END;
+    Q = PROCEDURE (VAR a: INTEGER; b: ARRAY OF CHAR): BOOLEAN;
+  VAR
+    a, b: INTEGER; s: SET;
+    p: P; f: BOOLEAN; e: E;
+    v: ARRAY 9 OF INTEGER;
+
+  (** Adds. *)
+  PROCEDURE Add*(i: INTEGER; VAR j: INTEGER): INTEGER;
+  VAR k: INTEGER;
+
+    PROCEDURE Inner; BEGIN INC(k, i) END Inner;
+
+  BEGIN
+    k := j; Inner;
+    j := (i + j) * k DIV 2 MOD 7
+  RETURN ABS(j)
+  END Add;
+
+  PROCEDURE Nothing; END Nothing;
+
+  PROCEDURE Is(VAR one: R): BOOLEAN;
+  RETURN (one IS E) & (one(E).z[0, 1] > 1.0)
+  END Is;
+
+  BEGIN
+    NEW(p); DEFER FREE(p); Nothing;
+    p.x := 1; p^.y := Add(p.x, a);
+    IF f THEN a := 1 ELSIF ~f OR (a <= b) THEN a := 2 ELSE a := 3 END;
+    WHILE a > 0 DO DEC(a) ELSIF b > 0 DO DEC(b) END;
+    REPEAT INC(a) UNTIL a >= 10;
+    FOR a := 0 TO 8 BY 2 DO v[a] := a END;
+    CASE a OF 1, 2: b := 1 | c .. 5: b := 2; ELSE b := 0 END;
+    CASE "x"[0] OF "a" .. "z": f := TRUE | 30X: END;
+    s := {1, 3 .. 5} + {} - {a}; f := a IN s;
+    IF p # NIL THEN f := Is(e) END
+  END M.
+  """::bytes)
+END Sample;
+
+END Cases.

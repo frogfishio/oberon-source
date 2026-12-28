@@ -1,0 +1,38 @@
+(* Prints where the name at a place is declared, and its comment: where LINE:COLUMN FILE ... The place is in the first file. *)
+MODULE Main;
+IMPORT Source, Names := Source.Names, Text, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;      (* No source is as large, and a wrong path should not fill the memory. *)
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+PROCEDURE Read(VAR names: Names.Names): BOOLEAN;
+VAR i: INTEGER; path: STRING; text: BYTES; report: Files.Report; file: Source.File; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  FOR i := 1 TO Process.ArgumentCount() - 1 DO
+    IF (Process.Argument(i, path) # Process.Ok) OR (Files.ReadAll(path, MaxFile, text, report) # 0) OR (Source.Parse(text, file) > Source.Syntax) OR
+      (Names.Add(names, file, path) # Names.Ok) THEN Print("cannot read " + path + ", or it is there twice"); ok := FALSE END
+  END
+RETURN ok & (Names.Resolve(names) = Names.Ok)
+END Read;
+
+PROCEDURE main(): INTEGER;
+VAR names: Names.Names; file: Source.File; n, declaration: Source.Node; place: Source.Position; word, line, column: STRING; at, number: INTEGER; ok: BOOLEAN;
+BEGIN
+  Names.Open(names); ok := FALSE;
+  IF (Process.ArgumentCount() < 2) OR (Process.Argument(0, word) # Process.Ok) OR ~Text.Cut(word, ":", line, column) OR
+    (Text.ParseInt(line, place.line, at) # 0) OR (Text.ParseInt(column, place.column, at) # 0) THEN Print("usage: where LINE:COLUMN FILE ...")
+  ELSIF Read(names) THEN
+    Names.GetFile(names, 0, file);
+    IF ~Source.NodeAtPlace(file, place, n) OR (Names.Meaning(names, n) = Names.Nothing) THEN Print("there is no name at this place")
+    ELSIF Names.Declaration(names, n, number, declaration) THEN Print(Names.PlaceOf(names, declaration) + ": " + Source.NameOf(declaration) + " " + Source.Doc(declaration)); ok := TRUE
+    ELSIF Names.Meaning(names, n) = Names.BuiltIn THEN Print(Source.NameOf(n) + " belongs to the language"); ok := TRUE
+    ELSIF Names.Needs(names, n) # "" THEN Print(Source.NameOf(n) + " is in " + Names.Needs(names, n) + ", which is not among the files")
+    ELSE Print(Source.NameOf(n) + " is not declared in these files, or twice") END
+  END;
+  Names.Close(names)
+RETURN ORD(~ok) END main;
+END Main.

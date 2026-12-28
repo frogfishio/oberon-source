@@ -1,0 +1,257 @@
+MODULE Source.Edit;
+(* Make the new text, read it, and compare what is outside the edits. *)
+IMPORT Source, T := Source.Tokens, Managed := Bytes.Managed;
+
+CONST BlockSize = 4096;   (* LIMITS.md#blocks *)
+
+TYPE
+  (* Bytes that are written from the front to the back. *)
+  Table = RECORD data: BYTES; block: ARRAY BlockSize OF BYTE; used: INTEGER END;
+
+(* ---- The new text ---- *)
+
+(* data has one reference only, so that it grows where it is. *)
+PROCEDURE Flush(VAR t: Table);
+VAR rest: BYTES;
+BEGIN
+  IF t.used = BlockSize THEN t.data := t.data + BYTES(t.block)
+  ELSIF t.used > 0 THEN ASSERT(Managed.Freeze(t.block, t.used, rest) = Managed.Ok); t.data := t.data + rest END;
+  t.used := 0
+END Flush;
+
+PROCEDURE Put(VAR t: Table; value: BYTE);
+BEGIN IF t.used = BlockSize THEN Flush(t) END; t.block[t.used] := value; INC(t.used)
+END Put;
+
+PROCEDURE Put4(VAR t: Table; value: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO 4 DO Put(t, value MOD 256); value := value DIV 256 END   (* LIMITS.md#fields-in-tables *)
+END Put4;
+
+PROCEDURE PutPart(VAR t: Table; data: BYTES; from, to: INTEGER);
+BEGIN WHILE from < to DO Put(t, data[from]); INC(from) END
+END PutPart;
+
+(* The places of the edits in the old text, in its order. *)
+PROCEDURE Arrange(VAR e: Edits; VAR others, cuts: Item; VAR all: Item; VAR status: INTEGER);
+VAR i, last: Item;
+BEGIN
+  i := others;
+  WHILE i # NIL DO
+    IF i.kind = Replacing THEN i.start := Source.StartOfToken(e.file, i.first); i.end := Source.StartOfToken(e.file, i.last + 1)
+    ELSIF i.kind = Inserting THEN i.start := Source.StartOfToken(e.file, WithAbove(e.file, i.first, Source.NodeCount(e.file))); i.end := i.start
+    ELSE i.start := Source.StartOfToken(e.file, i.last + 1); i.end := i.start END;
+    i.key := i.start; i.sub := ORD(i.kind = Replacing); i := i.next
+  END;
+  i := cuts; WHILE i # NIL DO i.key := i.start; i.sub := 1; i := i.next END;
+  Sort(others); Sort(cuts); all := Merge(others, cuts); others := NIL; cuts := NIL;
+  i := all; last := NIL;
+  WHILE i # NIL DO
+    IF (last # NIL) & (status = Ok) & (i.start < last.end) THEN
+      IF i.kind = Cutting THEN i := last END; Refuse(e, i, Overlap, "another edit removes the same place", status); i := NIL
+    ELSE last := i; i := i.next END
+  END
+END Arrange;
+
+PROCEDURE Build(e: Edits; all: Item): BYTES;
+VAR t: Table; i: Item; text, none, result: BYTES; at, size: INTEGER;
+BEGIN
+  t.used := 0; text := Source.Bytes(e.file); at := 0; size := 0; i := all;
+  WHILE i # NIL DO
+    PutPart(t, text, at, i.start); INC(size, i.start - at); i.out := size; INC(size, i.textSize);
+    IF i.textAt < 0 THEN Put(t, 32) ELSE PutPart(t, e.texts, i.textAt, i.textAt + i.textSize) END;
+    at := i.end; i := i.next
+  END;
+  PutPart(t, text, at, LEN(text)); Flush(t); result := t.data; t.data := none
+RETURN result
+END Build;
+
+(* ---- What is outside ---- *)
+
+(* Refuse for something between two bytes of the new text: name the first edit that touches it, or else the last one before it. *)
+PROCEDURE Blame(VAR e: Edits; all: Item; from, to, reasonCode: INTEGER; reason: STRING; VAR status: INTEGER);
+VAR i, near: Item;
+BEGIN
+  i := all; near := all;
+  WHILE i # NIL DO
+    IF i.out > to THEN i := NIL ELSE near := i; IF i.out + i.textSize >= from THEN i := NIL ELSE i := i.next END END
+  END;
+  Refuse(e, near, reasonCode, reason, status)
+END Blame;
+
+(* Each mistake must have been there before, at the same byte of what is kept. *)
+PROCEDURE CheckMistakes(VAR e: Edits; all: Item; new: Source.File; VAR status: INTEGER);
+VAR i, old, shift, last: INTEGER; at: Item; m, was: Source.Mistake; kept, found: BOOLEAN;
+BEGIN
+  i := 0; old := 0; at := all; shift := 0; last := 0;
+  WHILE (i < Source.MistakeCount(new)) & (status = Ok) DO
+    Source.GetMistake(new, i, m); IF m.start < last THEN at := all; shift := 0 END; last := m.start;
+    WHILE (at # NIL) & (at.out + at.textSize <= m.start) DO shift := at.out + at.textSize - at.end; at := at.next END;
+    kept := (at = NIL) OR (m.start < at.out); found := FALSE;
+    WHILE kept & ~found & (old < Source.MistakeCount(e.file)) DO
+      Source.GetMistake(e.file, old, was); INC(old); found := (was.start + shift = m.start) & (was.code = m.code) & (was.wanted = m.wanted)
+    END;
+    IF ~found THEN Blame(e, all, m.start, m.start + m.count, NewMistake, Source.Explain(m), status) END;
+    INC(i)
+  END
+END CheckMistakes;
+
+(* Compare the tokens outside. oldKept and newKept become tables with the number of tokens that are kept before each one;
+   blanks and comments are compared but not counted. The items learn which tokens their texts became. *)
+PROCEDURE CheckTokens(VAR e: Edits; all: Item; new: Source.File; VAR oldKept, newKept: BYTES; VAR status: INTEGER);
+VAR a, b: Table; i, j, start, end, count, seen, shift, kind: INTEGER; old, at: Item; same, inside: BOOLEAN; none: BYTES;
+
+  (* The next old token that is kept. Its number is i, or that behind the last one. *)
+  PROCEDURE NextKept;
+  VAR go: BOOLEAN;
+  BEGIN
+    go := TRUE;
+    WHILE go & (i < Source.TokenCount(e.file)) DO
+      kind := Source.KindOfToken(e.file, i); start := Source.StartOfToken(e.file, i); end := Source.StartOfToken(e.file, i + 1);
+      WHILE (old # NIL) & (old.end <= start) DO old := old.next END;
+      go := (kind = T.Blank) OR (old # NIL) & (old.start <= start);
+      IF go THEN Put4(a, seen); INC(i) END
+    END
+  END NextKept;
+
+BEGIN
+  a.used := 0; b.used := 0; i := 0; j := 0; count := 0; seen := 0; shift := 0; old := all; at := all; same := TRUE; NextKept;
+  WHILE same & (j < Source.TokenCount(new)) DO
+    Put4(b, count);
+    IF Source.KindOfToken(new, j) # T.Blank THEN
+      WHILE (at # NIL) & (at.out + at.textSize <= Source.StartOfToken(new, j)) DO shift := at.out + at.textSize - at.end; at := at.next END;
+      inside := (at # NIL) & (Source.StartOfToken(new, j + 1) > at.out);
+      IF inside THEN
+        same := (Source.StartOfToken(new, j) >= at.out) & (Source.StartOfToken(new, j + 1) <= at.out + at.textSize);
+        IF ~T.IsAside(Source.KindOfToken(new, j)) THEN IF at.newFirst < 0 THEN at.newFirst := j END; at.newLast := j END
+      ELSE
+        same := (i < Source.TokenCount(e.file)) & (start + shift = Source.StartOfToken(new, j)) & (kind = Source.KindOfToken(new, j)) &
+          (end + shift = Source.StartOfToken(new, j + 1));
+        IF same THEN Put4(a, seen); IF ~T.IsAside(kind) THEN INC(count) END; seen := count; INC(i); NextKept END
+      END
+    END;
+    IF same THEN INC(j) END
+  END;
+  IF same & (i < Source.TokenCount(e.file)) THEN same := FALSE; DEC(j) END;
+  IF same THEN
+    Put4(a, count); Put4(b, count); Flush(a); Flush(b); oldKept := a.data; newKept := b.data; a.data := none; b.data := none
+  ELSE
+    Blame(e, all, Source.StartOfToken(new, j), Source.StartOfToken(new, j + 1), ChangesAround, "a word or sign outside the edits is read as something else", status)
+  END
+END CheckTokens;
+
+(* The numbers of the first token that is kept in a node and of the one behind the last. The same if the node is edited as a whole. *)
+PROCEDURE IsKept(kept: BYTES; first, last: INTEGER; VAR from, to: INTEGER): BOOLEAN;
+BEGIN from := Number(kept, 4 * first, 4); to := Number(kept, 4 * (last + 1), 4)
+RETURN from < to
+END IsKept;
+
+PROCEDURE Stays(kept: BYTES; n: Source.Node): BOOLEAN;
+VAR from, to: INTEGER;
+RETURN IsKept(kept, Source.FirstToken(n), Source.LastToken(n), from, to)
+END Stays;
+
+(* Two nodes have the same kept tokens and the same kind, and are the same for their parents. *)
+PROCEDURE AreSame(oldKept, newKept: BYTES; a, b: Source.Facts): BOOLEAN;
+VAR c, d, e, f: INTEGER;
+RETURN IsKept(oldKept, a.first, a.last, c, d) & IsKept(newKept, b.first, b.last, e, f) & (c = e) & (d = f) &
+  (a.kind = b.kind) & (a.role = b.role) & (a.operator = b.operator)
+END AreSame;
+
+(* The nodes that have something of the old text, one by one. Each is a run of tokens and comes behind those inside it, so
+   that two trees with the same rows of nodes are the same. *)
+PROCEDURE CheckNodes(VAR e: Edits; all: Item; new: Source.File; oldKept, newKept: BYTES; VAR status: INTEGER);
+VAR i, j: INTEGER; a, b: Source.Facts;
+
+  PROCEDURE NextKept(file: Source.File; kept: BYTES; VAR at: INTEGER; VAR facts: Source.Facts): BOOLEAN;
+  VAR found: BOOLEAN; from, to: INTEGER;
+  BEGIN
+    found := FALSE;
+    WHILE ~found & (at < Source.NodeCount(file)) DO Source.GetFacts(file, at, facts); INC(at); found := IsKept(kept, facts.first, facts.last, from, to) END
+  RETURN found
+  END NextKept;
+
+BEGIN
+  i := 0; j := 0;
+  WHILE (status = Ok) & NextKept(new, newKept, j, b) DO
+    IF ~NextKept(e.file, oldKept, i, a) OR ~AreSame(oldKept, newKept, a, b) THEN
+      Blame(e, all, Source.StartOfToken(new, b.first), Source.StartOfToken(new, b.last + 1), ChangesAround,
+        "outside the edits, " + Source.KindName(b.kind) + " is not what it was", status)
+    END
+  END;
+  IF (status = Ok) & NextKept(e.file, oldKept, i, a) THEN Blame(e, all, 0, 0, ChangesAround, "something outside the edits is gone", status) END
+END CheckNodes;
+
+(* May a node of this kind have any number of nodes in the place of one? *)
+PROCEDURE IsList(kind: INTEGER): BOOLEAN;
+VAR list: BOOLEAN;
+BEGIN
+  CASE kind OF
+    Source.Module, Source.Imports, Source.Constants, Source.Types, Source.Variables, Source.VariableList, Source.Procedure, Source.Signature,
+    Source.ParameterList, Source.ArrayType, Source.RecordType, Source.FieldList, Source.Statements, Source.If, Source.While, Source.Case,
+    Source.Arm, Source.Set, Source.Designator, Source.Index, Source.Arguments, Source.Hint, Source.HintList, Source.HintRecord: list := TRUE
+  ELSE list := FALSE
+  END
+RETURN list
+END IsList;
+
+(* The text of a Replace must stand where the node stood: under the same parent, and as one node if that is no
+   list. Tokens that fit nowhere had no place. *)
+PROCEDURE CheckReplaced(VAR e: Edits; all: Item; new: Source.File; oldKept, newKept: BYTES; VAR status: INTEGER);
+VAR i: Item; old, n: Source.Node; a, b: Source.Facts; more, one, fine: BOOLEAN;
+BEGIN
+  i := all;
+  WHILE (i # NIL) & (status = Ok) DO
+    IF (i.kind = Replacing) & (i.newFirst >= 0) THEN
+      Source.GetNode(e.file, i.node, old); more := (Source.Kind(old) # Source.Error) & Source.Parent(old, old); WHILE more & ~Stays(oldKept, old) DO more := Source.Parent(old, old) END;
+      IF more THEN
+        fine := Source.NodeAt(new, Source.StartOfToken(new, i.newFirst), n); WHILE fine & (Source.LastToken(n) < i.newLast) DO fine := Source.Parent(n, n) END;
+        one := fine & ~Stays(newKept, n); WHILE fine & ~Stays(newKept, n) DO fine := Source.Parent(n, n) END;
+        IF fine THEN
+          Source.GetFacts(e.file, Source.Number(old), a); Source.GetFacts(new, Source.Number(n), b); fine := AreSame(oldKept, newKept, a, b) & (one OR IsList(a.kind))
+        END;
+        IF ~fine THEN
+          Refuse(e, i, ChangesAround, "the text does not stand in the place of the node alone", status)
+        END
+      END
+    END;
+    i := i.next
+  END
+END CheckReplaced;
+
+(* ---- Apply ---- *)
+
+(** Make all edits at once, and read the new text with the limits of the file. With Ok it is in file, and the next edits
+   are for that file. With every other result file is as it was, the edits are still there, and Problem and Reason tell more.
+
+   Ok says that every byte outside the edits is kept, and that the tree outside them is the same. A file that has mistakes
+   can be edited and may keep them. A comment that is kept may belong to another node then, for example to a statement
+   that was put between it and its own. *)
+PROCEDURE Apply*(VAR e: Edits; VAR file: Source.File): INTEGER;
+VAR status: INTEGER; removals, others, cuts, all: Item; changed: BOOLEAN; new: Source.File; limits: Source.Limits; oldKept, newKept: BYTES;
+BEGIN
+  status := Ok; removals := NIL; others := NIL; cuts := NIL; all := NIL; e.refused := FALSE; e.node := -1; e.reason := "";
+  IF e.strange THEN Refuse(e, NIL, OtherFile, "a node is not of this file", status) END;
+  IF status = Ok THEN Load(e, removals, others, status) END;
+  IF status = Ok THEN CheckInside(e, removals, others, status) END;
+  IF status = Ok THEN RemoveEmptied(e.file, removals, changed); IF changed THEN CheckInside(e, removals, others, status) END END;
+  IF status = Ok THEN CutAll(e.file, removals, cuts, status) END;
+  IF status = Ok THEN Arrange(e, others, cuts, all, status) END;
+  IF status = Ok THEN
+    Source.GetLimits(e.file, limits); status := Source.ParseWithin(Build(e, all), limits, new); IF status = Source.Syntax THEN status := Ok END
+  END;
+  IF status = Ok THEN CheckMistakes(e, all, new, status) END;
+  IF status = Ok THEN CheckTokens(e, all, new, oldKept, newKept, status) END;
+  IF status = Ok THEN CheckNodes(e, all, new, oldKept, newKept, status) END;
+  IF status = Ok THEN CheckReplaced(e, all, new, oldKept, newKept, status) END;
+  Release(removals); Release(others); Release(cuts); Release(all);
+  IF status = Ok THEN file := new; Open(e, new)
+  ELSIF e.reason = "" THEN
+    IF status = TooLarge THEN e.reason := "the new text is larger than the limits of the file"
+    ELSIF status = TooDeep THEN e.reason := "the new text is deeper than the limits of the file"
+    ELSE e.reason := "out of memory" END
+  END
+RETURN status
+END Apply;
+
+END Source.Edit.

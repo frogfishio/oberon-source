@@ -1,0 +1,56 @@
+(* Gives a declaration another name in all files of a program: rename LINE:COLUMN NAME FILE ...
+   The place is one in the first file, and may be the declaration or a use of it. *)
+MODULE Main;
+IMPORT Source, Names := Source.Names, Text, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;      (* No source is as large, and a wrong path should not fill the memory. *)
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+PROCEDURE Read(VAR names: Names.Names): BOOLEAN;
+VAR i: INTEGER; path: STRING; text: BYTES; report: Files.Report; file: Source.File; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  FOR i := 2 TO Process.ArgumentCount() - 1 DO
+    IF (Process.Argument(i, path) # Process.Ok) OR (Files.ReadAll(path, MaxFile, text, report) # 0) OR (Source.Parse(text, file) > Source.Syntax) OR
+      (Names.Add(names, file, path) # Names.Ok) THEN Print("cannot read " + path + ", or it is there twice"); ok := FALSE END
+  END
+RETURN ok & (Names.Resolve(names) = Names.Ok)
+END Read;
+
+(* Write the files that changed. *)
+PROCEDURE Write(names: Names.Names): BOOLEAN;
+VAR i: INTEGER; path: STRING; before: BYTES; report: Files.Report; file: Source.File; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  FOR i := 0 TO Names.FileCount(names) - 1 DO
+    Names.GetFile(names, i, file); path := Names.PathOf(names, i);
+    IF (Files.ReadAll(path, MaxFile, before, report) # 0) OR (before # Source.Bytes(file)) THEN
+      IF Files.Replace(path, Source.Bytes(file), report) = 0 THEN Print("changed " + path) ELSE Print("cannot write " + path); ok := FALSE END
+    END
+  END
+RETURN ok
+END Write;
+
+PROCEDURE main(): INTEGER;
+VAR names: Names.Names; file: Source.File; n: Source.Node; place: Source.Position; word, line, column, old, new: STRING; at, number: INTEGER; ok: BOOLEAN; mentions: Names.Mentions; m: Names.Mention;
+BEGIN
+  Names.Open(names); ok := FALSE;
+  IF (Process.ArgumentCount() < 3) OR (Process.Argument(0, word) # Process.Ok) OR (Process.Argument(1, new) # Process.Ok) OR ~Text.Cut(word, ":", line, column) OR
+    (Text.ParseInt(line, place.line, at) # 0) OR (Text.ParseInt(column, place.column, at) # 0) THEN Print("usage: rename LINE:COLUMN NAME FILE ...")
+  ELSIF Read(names) THEN
+    Names.GetFile(names, 0, file);
+    IF ~Source.NodeAtPlace(file, place, n) OR (Names.Meaning(names, n) = Names.Nothing) THEN Print("there is no name at this place")
+    ELSE
+      old := Source.NameOf(n);
+      IF Names.RenameExported(names, n, new) = Names.Ok THEN
+        ok := Write(names); Names.FindMentions(names, old, mentions);
+        WHILE Names.NextMention(names, mentions, m) = Names.Ok DO Print(Names.PathOf(names, m.file) + ":" + Source.PlaceText(m.place) + ": this still says " + old) END
+      ELSIF Names.Problem(names, number, n) THEN Print(Names.PlaceOf(names, n) + ": " + Names.Reason(names)) ELSE Print(Names.Reason(names)) END
+    END
+  END;
+  Names.Close(names)
+RETURN ORD(~ok) END main;
+END Main.

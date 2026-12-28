@@ -1,0 +1,259 @@
+MODULE Source.Names;
+(* Fields. They need the types of what stands before the point, and nothing else does. *)
+IMPORT Source;
+
+CONST Unasked = 0; Asking = 1; Settled = 2;     (* The states of the name of a type. *)
+
+TYPE
+  (* A type is the node that says it, after dims of its indices. Without a node it is unknown, because of the module in
+     needs, or of no interest here. *)
+  Type = RECORD unit: Unit; node, dims: INTEGER; needs: Module END;
+
+PROCEDURE NoType(VAR t: Type);
+BEGIN t.unit := NIL; t.node := None; t.dims := 0; t.needs := NIL
+END NoType;
+
+PROCEDURE TypeOfNode(u: Unit; node: INTEGER; VAR t: Type);
+BEGIN t.unit := u; t.node := node; t.dims := 0; t.needs := NIL
+END TypeOfNode;
+
+PROCEDURE TypeOfSymbol(y: Symbol; VAR t: Type);
+BEGIN
+  NoType(t); IF (y # NIL) & ((y.kind = OfVariable) OR (y.kind = OfParameter) OR (y.kind = OfField)) & (y.type # None) THEN TypeOfNode(y.unit, y.type, t) END
+END TypeOfSymbol;
+
+(* The type that the name of a type stands for. The names on the way learn it too, so that nobody goes that way again. A
+   circle stands for nothing. *)
+PROCEDURE Settle(y: TypeName);
+VAR p, next: TypeName; end, rest: Type;
+
+  (* What stands behind a name of a type: another one, or NIL and the end. *)
+  PROCEDURE Behind(p: TypeName; VAR end: Type): TypeName;
+  VAR n: Source.Node; use: Use; next: TypeName;
+  BEGIN
+    next := NIL; NoType(end);
+    IF p.type # None THEN
+      TypeOfNode(p.unit, p.type, end); Source.GetNode(p.unit.file, p.type, n);
+      IF (Source.Kind(n) = Source.Name) OR (Source.Kind(n) = Source.Qualified) THEN
+        use := UseOf(p.unit, n); NoType(end);
+        IF use # NIL THEN end.needs := use.needs; IF (use.needs = NIL) & (use.symbol # NIL) & (use.symbol.kind = OfType) THEN next := use.symbol(TypeName) END END
+      END
+    END
+  RETURN next
+  END Behind;
+
+BEGIN
+  NoType(end); p := y;
+  WHILE (p # NIL) & (p.state = Unasked) DO p.state := Asking; p := Behind(p, end) END;
+  IF p # NIL THEN NoType(end); IF p.state = Settled THEN end.unit := p.endUnit; end.node := p.endNode; end.needs := p.endNeeds END END;
+  p := y;
+  WHILE (p # NIL) & (p.state = Asking) DO
+    next := Behind(p, rest); p.state := Settled; p.endUnit := end.unit; p.endNode := end.node; p.endNeeds := end.needs; p := next
+  END
+END Settle;
+
+(* From names and indices to the record, the pointer or the rest of an array. *)
+PROCEDURE Follow(VAR t: Type);
+VAR n, child: Source.Node; use: Use; y: TypeName; kind, lengths, dims: INTEGER; go: BOOLEAN;
+BEGIN
+  go := t.node # None;
+  WHILE go DO
+    Source.GetNode(t.unit.file, t.node, n); kind := Source.Kind(n); go := FALSE;
+    IF (kind = Source.Name) OR (kind = Source.Qualified) THEN
+      use := UseOf(t.unit, n); dims := t.dims; NoType(t);
+      IF (use # NIL) & (use.needs # NIL) THEN t.needs := use.needs
+      ELSIF (use # NIL) & (use.symbol # NIL) & (use.symbol.kind = OfType) THEN
+        y := use.symbol(TypeName); Settle(y); t.unit := y.endUnit; t.node := y.endNode; t.needs := y.endNeeds; t.dims := dims; go := t.node # None
+      END
+    ELSIF t.dims > 0 THEN
+      lengths := 0; go := (kind = Source.ArrayType) OR (kind = Source.OpenArray);
+      IF go & Source.First(n, child) THEN WHILE (Source.Role(child) = Source.Length) & Source.Next(child) DO INC(lengths) END END;
+      IF kind = Source.OpenArray THEN lengths := 1 END;
+      IF ~go OR (lengths = 0) OR (Source.Kind(child) = Source.None) THEN go := FALSE; NoType(t)
+      ELSIF t.dims >= lengths THEN t.node := Source.Number(child); t.dims := t.dims - lengths
+      ELSE go := FALSE END
+    END
+  END
+END Follow;
+
+(* If it is a pointer, what it points to. *)
+PROCEDURE FollowPointer(VAR t: Type);
+VAR n, child: Source.Node;
+BEGIN
+  Follow(t);
+  IF t.node # None THEN
+    Source.GetNode(t.unit.file, t.node, n);
+    IF Source.Kind(n) = Source.PointerType THEN IF Source.First(n, child) THEN t.node := Source.Number(child); Follow(t) ELSE NoType(t) END END
+  END
+END FollowPointer;
+
+PROCEDURE RecordOf(t: Type): Scope;
+VAR c: Scope;
+BEGIN c := NIL; IF t.node # None THEN c := FindScope(t.unit, t.node); IF (c # NIL) & (c.kind # Record) THEN c := NIL END END
+RETURN c
+END RecordOf;
+
+(* ---- Records ----
+   Each record that extends another one is inside it, like a procedure in a procedure. All of them are gone through once in
+   that order, and get a number when they are entered and one when they are left: a record extends another one if it was
+   entered while that one was open. *)
+
+(* What a record extends. *)
+PROCEDURE FindBase(c: Scope);
+VAR n, child: Source.Node; t: Type;
+BEGIN
+  Source.GetNode(c.unit.file, c.node, n);
+  IF Source.Child(n, Source.Base, child) THEN
+    TypeOfNode(c.unit, Source.Number(child), t); Follow(t); c.needs := t.needs; c.base := RecordOf(t);
+    IF c.base # NIL THEN c.sibling := c.base.extension; c.base.extension := c END
+  END
+END FindBase;
+
+(* Put a field behind the last one in the order of the records, and below the one of the same name that its record gets from a base. *)
+PROCEDURE LinkField(f: Field);
+VAR b: Field;
+BEGIN
+  b := f.word.fields; f.back := b; f.word.fields := f; f.jump := b; f.place := 0;
+  IF b # NIL THEN f.place := b.place + 1; IF (b.jump # NIL) & (b.jump.jump # NIL) & (b.place - b.jump.place = b.jump.place - b.jump.jump.place) THEN f.jump := b.jump.jump END END;
+  f.hidden := f.word.nearest; f.word.nearest := f; f.above := NIL; f.leap := NIL; f.level := 0;
+  IF f.hidden # NIL THEN
+    b := f.hidden(Field); f.above := b; f.leap := b; f.level := b.level + 1;
+    IF (b.leap # NIL) & (b.leap.leap # NIL) & (b.level - b.leap.level = b.leap.level - b.leap.leap.level) THEN f.leap := b.leap.leap END;
+    (* A record cannot have a field with the name of one it gets from its base. *)
+    IF b.exported OR (b.module = f.module) THEN f.twice := TRUE END
+  END
+END LinkField;
+
+PROCEDURE EnterRecord(c: Scope; VAR number: INTEGER);
+VAR y: Symbol;
+BEGIN
+  INC(number); c.enter := number; IF c.base # NIL THEN c.needs := c.base.needs END;
+  y := c.symbols; WHILE y # NIL DO LinkField(y(Field)); y := y.next END
+END EnterRecord;
+
+(* A record with all that extend it. *)
+PROCEDURE OrderFrom(top: Scope; VAR number: INTEGER);
+VAR c, next: Scope;
+BEGIN
+  top.base := NIL; c := top; EnterRecord(c, number);
+  WHILE c # NIL DO
+    (* extension is where to go on. In a circle some were entered before. *)
+    next := c.extension; WHILE (next # NIL) & (next.enter > 0) DO next := next.sibling END;
+    IF next # NIL THEN c.extension := next.sibling; c := next; EnterRecord(c, number) ELSE c.leave := number; Hide(c); c := c.base END
+  END
+END OrderFrom;
+
+PROCEDURE OrderRecords(s: Store);
+VAR t: Thing; number: INTEGER;
+
+  (* First those that extend nothing. What is left then is in a circle. *)
+  PROCEDURE OrderAll(circles: BOOLEAN);
+  VAR t: Thing; c: Scope;
+  BEGIN
+    t := s.things;
+    WHILE t # NIL DO
+      IF t IS Scope THEN c := t(Scope); IF (c.kind = Record) & (c.enter = 0) & (circles OR (c.base = NIL)) THEN OrderFrom(c, number) END END; t := t.older
+    END
+  END OrderAll;
+
+BEGIN
+  t := s.things; WHILE t # NIL DO IF t IS Scope THEN IF t(Scope).kind = Record THEN FindBase(t(Scope)) END END; t := t.older END;
+  number := 0; OrderAll(FALSE); OrderAll(TRUE)
+END OrderRecords;
+
+(* A field of a record or of one it extends, the nearest one. No record can have a field that its reader sees in a base too,
+   so that a private one from another module hides none. needs is set if a base is Unread.
+
+   Of all fields with this name the last one that was entered before the record is either in a base of it or below that. *)
+PROCEDURE FindField(s: Store; from: Scope; text: BYTES; start, count: INTEGER; VAR needs: Module): Symbol;
+VAR f: Field; w: Word;
+BEGIN
+  f := NIL; w := FindWord(s, text, start, count, FALSE); IF w # NIL THEN f := w.fields END;
+  WHILE (f # NIL) & (f.scope.enter > from.enter) DO IF (f.jump # NIL) & (f.jump.scope.enter > from.enter) THEN f := f.jump ELSE f := f.back END END;
+  WHILE (f # NIL) & (f.scope.leave < from.enter) DO IF (f.leap # NIL) & (f.leap.scope.leave < from.enter) THEN f := f.leap ELSE f := f.above END END;
+  needs := NIL; IF f = NIL THEN needs := from.needs END
+RETURN f
+END FindField;
+
+(* ---- Designators ---- *)
+
+(* Arguments with one name alone may be a type guard. *)
+PROCEDURE GuardType(u: Unit; arguments: Source.Node; VAR t: Type);
+VAR child, field: Source.Node; use: Use;
+BEGIN
+  NoType(t); use := NIL;
+  IF Source.First(arguments, child) THEN
+    use := FindUse(u, Source.Number(child)); field := child;
+    IF (Source.Kind(child) = Source.Designator) & Source.First(child, field) & Source.Next(field) THEN use := FindUse(u, Source.Number(field)) END
+  END;
+  IF use # NIL THEN
+    IF use.needs # NIL THEN t.needs := use.needs
+    ELSIF (use.symbol # NIL) & (use.symbol.kind = OfType) & (use.symbol.type # None) THEN TypeOfNode(use.symbol.unit, use.symbol.type, t) END
+  END
+END GuardType;
+
+PROCEDURE NoteFields(s: Store; u: Unit; n: Source.Node);
+VAR child, next, index: Source.Node; use: Use; t: Type; more: BOOLEAN; kind, token, start: INTEGER; c: Scope; y: Symbol; needs: Module;
+BEGIN
+  NoType(t); more := Source.First(n, child);
+  IF Source.Kind(child) = Source.Name THEN
+    use := FindUse(u, Source.Number(child));
+    IF (use # NIL) & (use.symbol # NIL) THEN
+      TypeOfSymbol(use.symbol, t); IF use.symbol.narrow # NIL THEN TypeOfNode(u, use.symbol.narrow.node, t) END
+    END
+  END;
+  more := more & Source.Next(child);
+  WHILE more & ~s.full DO
+    kind := Source.Kind(child); next := child; more := Source.Next(next);
+    IF kind = Source.Field THEN
+      use := FindUse(u, Source.Number(child));
+      IF use # NIL THEN TypeOfSymbol(use.symbol, t); t.needs := use.needs
+      ELSIF ~Source.IsBroken(child) THEN
+        FollowPointer(t); y := NIL; needs := t.needs; c := RecordOf(t); token := Source.LastToken(child); start := Source.StartOfToken(u.file, token);
+        IF c # NIL THEN y := FindField(s, c, Source.Bytes(u.file), start, Source.StartOfToken(u.file, token + 1) - start, needs) END;
+        IF y # NIL THEN needs := NIL END;
+        Note(s, u, Source.Number(child), token, y, needs, FALSE); TypeOfSymbol(y, t); t.needs := needs
+      ELSE NoType(t) END
+    ELSIF kind = Source.Dereference THEN FollowPointer(t)
+    ELSIF kind = Source.Index THEN
+      IF t.node # None THEN IF Source.First(child, index) THEN REPEAT INC(t.dims) UNTIL ~Source.Next(index) END END
+    ELSIF (kind = Source.Arguments) & more THEN GuardType(u, child, t)
+    ELSE NoType(t) END;
+    child := next
+  END
+END NoteFields;
+
+(* In the arm of a CASE over types the variable has the type of the label. *)
+PROCEDURE NarrowBy(s: Store; u: Unit; arm: Source.Node; VAR narrow: Narrow);
+VAR selector, label, up: Source.Node; variable, use: Use; i: Narrow;
+BEGIN
+  IF Source.Parent(arm, up) & Source.First(up, selector) & (Source.Kind(selector) = Source.Name) & Source.First(arm, label) & (Source.Role(label) = Source.Label) THEN
+    variable := FindUse(u, Source.Number(selector)); use := UseOf(u, label);
+    IF (variable # NIL) & (variable.symbol # NIL) & (use # NIL) & ((use.needs # NIL) OR (use.symbol # NIL) & (use.symbol.kind = OfType)) THEN
+      NEW(i);
+      IF i = NIL THEN s.full := TRUE
+      ELSE i.symbol := variable.symbol; i.node := Source.Number(label); i.last := Source.LastToken(arm); i.next := narrow; narrow := i; i.outer := i.symbol.narrow; i.symbol.narrow := i END
+    END
+  END
+END NarrowBy;
+
+PROCEDURE LookUpFields(s: Store; u: Unit);
+VAR n: Source.Node; w: Source.Walker; kind: INTEGER; narrow: Narrow;
+
+  PROCEDURE Drop(to: INTEGER);
+  VAR i: Narrow;
+  BEGIN WHILE (narrow # NIL) & (narrow.last < to) DO i := narrow; i.symbol.narrow := i.outer; narrow := narrow.next; FREE(i) END
+  END Drop;
+
+BEGIN
+  narrow := NIL; Source.Root(u.file, n); Source.Walk(n, w);
+  WHILE ~s.full & Source.Step(w, n) DO
+    kind := Source.Kind(n); Drop(Source.FirstToken(n));
+    IF kind = Source.Hint THEN Source.Skip(w)
+    ELSIF kind = Source.Arm THEN NarrowBy(s, u, n, narrow)
+    ELSIF kind = Source.Designator THEN NoteFields(s, u, n) END
+  END;
+  Drop(Source.TokenCount(u.file))
+END LookUpFields;
+
+END Source.Names.

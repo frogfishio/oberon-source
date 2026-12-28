@@ -1,0 +1,220 @@
+MODULE Source.Names;
+(* Renaming, and the places where it changes nothing. The new files are resolved anew. A renaming keeps the tree, so that
+   each name can be compared with the one at the same place before. *)
+IMPORT Source, T := Source.Tokens, Managed := Bytes.Managed, Strings := Text;
+
+CONST BlockSize = 4096;   (* LIMITS.md#blocks *)
+
+TYPE
+  Text = RECORD data: BYTES; block: ARRAY BlockSize OF BYTE; used: INTEGER END;
+
+(* ---- The new text ---- *)
+
+PROCEDURE Flush(VAR t: Text);
+VAR rest: BYTES;
+BEGIN
+  IF t.used = BlockSize THEN t.data := t.data + BYTES(t.block)
+  ELSIF t.used > 0 THEN ASSERT(Managed.Freeze(t.block, t.used, rest) = Managed.Ok); t.data := t.data + rest END;
+  t.used := 0
+END Flush;
+
+PROCEDURE PutPart(VAR t: Text; data: BYTES; from, to: INTEGER);
+BEGIN WHILE from < to DO IF t.used = BlockSize THEN Flush(t) END; t.block[t.used] := data[from]; INC(t.used); INC(from) END
+END PutPart;
+
+PROCEDURE PutAll(VAR t: Text; data: BYTES);
+BEGIN PutPart(t, data, 0, LEN(data))
+END PutAll;
+
+(* The text of a file with a new name for a symbol. added is the number of the node that is new in it, or None. *)
+PROCEDURE Renamed(u: Unit; y: Symbol; name: BYTES; VAR use: Use; VAR added: INTEGER): BYTES;
+VAR t: Text; text: BYTES; at, start, end: INTEGER; n, up, child: Source.Node; bare: BOOLEAN;
+BEGIN
+  t.used := 0; text := Source.Bytes(u.file); at := 0; added := None;
+  WHILE (use # NIL) & (use.unit = u) DO
+    Source.GetNode(u.file, use.node, n); start := Source.StartOfToken(u.file, use.token); end := Source.StartOfToken(u.file, use.token + 1);
+    IF start < at THEN (* The alias of an import is there twice, as a name and as the import. *)
+    ELSIF (y.kind = OfImport) & use.declares & (Source.First(n, child)) & (Source.Kind(child) = Source.Path) THEN
+      start := Source.Start(child); PutPart(t, text, at, start); PutAll(t, name); PutAll(t, BYTES(" := "::bytes)); PutPart(t, text, start, end); at := end;
+      added := Source.Number(child)
+    ELSE
+      PutPart(t, text, at, start); PutAll(t, name); at := end;
+      IF use.declares & (y.kind = OfProcedure) & Source.Parent(n, up) & (Source.Kind(up) = Source.Foreign) THEN
+        bare := ~Source.Child(up, Source.LinkName, child);
+        IF bare THEN
+          end := Source.Start(up) + Source.Count(up); PutPart(t, text, at, end); PutAll(t, BYTES(" [\""::bytes)); PutPart(t, text, start, start + y.word.count); PutAll(t, BYTES("\"]"::bytes));
+          at := end; added := Source.Number(up)
+        END
+      END
+    END;
+    use := use.next
+  END;
+  PutPart(t, text, at, LEN(text)); Flush(t)
+RETURN t.data
+END Renamed;
+
+(* ---- The comparison ---- *)
+
+PROCEDURE Refuse(VAR names: Names; use: Use; result: INTEGER; reason: STRING; VAR status: INTEGER);
+BEGIN
+  IF status = Ok THEN
+    status := result; names.refused := TRUE; names.reason := reason; names.node := None;
+    IF use # NIL THEN names.file := use.unit.number; names.node := use.node END
+  END
+END Refuse;
+
+(* The number that a node of the old file has in the new one. added tells for each file which node came in front of it. *)
+PROCEDURE Moved(added: Page; unit, node: INTEGER): INTEGER;
+VAR p: Page; t: Thing; key, i, result: INTEGER;
+BEGIN
+  p := added; key := unit; result := node;
+  WHILE p # NIL DO
+    i := key MOD Width; t := p.things[i]; p := p.below[i]; key := key DIV Width;
+    IF (t # NIL) & (t.key = unit) THEN IF node >= t(Use).node THEN INC(result) END; p := NIL END
+  END
+RETURN result
+END Moved;
+
+PROCEDURE SameTarget(added: Page; a, b: Use): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN
+  same := (a.meaning = b.meaning) & ((a.symbol = NIL) = (b.symbol = NIL)) & ((a.needs = NIL) = (b.needs = NIL));
+  IF same & (a.needs # NIL) THEN same := SameName(a.needs.word.text, a.needs.word.start, a.needs.word.count, b.needs.word.text, b.needs.word.start, b.needs.word.count) END;
+  IF same & (a.symbol # NIL) THEN
+    same := a.symbol.kind = b.symbol.kind;
+    IF same & (a.symbol.unit = NIL) THEN same := (b.symbol.unit = NIL) & (a.symbol.node = b.symbol.node)
+    ELSIF same THEN
+      same := (b.symbol.unit # NIL) & (a.symbol.unit.number = b.symbol.unit.number) &
+        (Moved(added, a.symbol.unit.number, a.symbol.node) = b.symbol.node)
+    END
+  END
+RETURN same
+END SameTarget;
+
+(* Every name in the old files, side by side with those in the new ones. *)
+PROCEDURE Compare(VAR names: Names; new: Store; added: Page; name: STRING; VAR status: INTEGER);
+VAR u, v: Unit; a, b: Use;
+BEGIN
+  u := names.data.first; v := new.first;
+  WHILE (status = Ok) & (u # NIL) DO
+    a := u.first; b := v.first;
+    WHILE (status = Ok) & (a # NIL) DO
+      (* The alias that Rename adds is a use without one before. *)
+      WHILE (b # NIL) & b.declares & a.declares & (b.node # Moved(added, u.number, a.node)) DO b := b.following END;
+      IF (b = NIL) OR (b.node # Moved(added, u.number, a.node)) THEN
+        Refuse(names, a, Hidden, "a name is not at its place any more", status)
+      ELSIF ~SameTarget(added, a, b) THEN
+        IF (b.meaning = Ambiguous) & a.declares THEN Refuse(names, a, Taken, "there is another " + name + " in the same place", status)
+        ELSIF b.meaning = Ambiguous THEN Refuse(names, a, Taken, "there would be two declarations of " + name, status)
+        ELSE Refuse(names, a, Hidden, "this name would mean another declaration", status) END
+      END;
+      a := a.following; IF b # NIL THEN b := b.following END
+    END;
+    IF (status = Ok) & (b # NIL) THEN Refuse(names, NIL, Hidden, "there is a name that was not there", status) END;
+    u := u.next; v := v.next
+  END
+END Compare;
+
+(* ---- Rename ---- *)
+
+PROCEDURE IsName(name: BYTES): BOOLEAN;
+VAR s: T.Scanner; t: T.Token;
+BEGIN T.Open(s, name)
+RETURN (LEN(name) > 0) & T.Next(s, t) & (t.kind = T.Name) & (t.count = LEN(name))
+END IsName;
+
+(* What can be said without the new files. *)
+PROCEDURE CheckOld(VAR names: Names; use: Use; name: STRING; bytes: BYTES; VAR status: INTEGER);
+VAR y: Symbol; u: Unit; needs: Module; c: Scope; n, up: Source.Node;
+BEGIN
+  y := use.symbol; Source.GetNode(use.unit.file, use.node, n);
+  IF ~IsName(bytes) THEN Refuse(names, NIL, NotAName, "'" + name + "' is no name", status) END;
+  IF (Source.Kind(n) = Source.Path) & Source.Parent(n, up) & (Source.Kind(up) = Source.Import) THEN
+    Refuse(names, use, Fixed, "the name of a module stands in file names and manifests too; to give the import another name, rename it where it is used", status)
+  ELSIF y = NIL THEN Refuse(names, use, NotSure, "the declaration of this name is not in these files", status)
+  ELSIF y.kind = OfLanguage THEN Refuse(names, use, Fixed, "this name belongs to the language", status)
+  ELSIF y.kind = OfModule THEN Refuse(names, use, Fixed, "the name of a module stands in file names and manifests too", status)
+  ELSIF y.twice THEN Refuse(names, use, NotSure, "it is declared twice", status)
+  ELSIF (y.kind = OfProcedure) & (y.scope = y.module.scope) & SameName(y.module.word.text, y.module.word.start, y.module.word.count, BYTES("Main"::bytes), 0, 4) &
+    SameName(y.word.text, y.word.start, y.word.count, BYTES("main"::bytes), 0, 4) THEN
+    Refuse(names, use, Fixed, "a program starts with Main.main", status)
+  END;
+  u := names.data.first;
+  WHILE (status = Ok) & (u # NIL) DO
+    IF Source.MistakeCount(u.file) > 0 THEN Refuse(names, NIL, HasMistakes, "a file of module " + ModuleName(u.module) + " has mistakes", status); names.file := u.number END;
+    u := u.next
+  END;
+  IF (status = Ok) & (y.kind = OfField) THEN
+    needs := y.scope.needs; c := y.scope.base; IF c # NIL THEN IF FindField(names.data, c, bytes, 0, LEN(bytes), needs) # NIL THEN needs := NIL END END;
+    IF needs # NIL THEN Refuse(names, use, NotSure, "the record extends one from " + ModuleName(needs) + ", which may have a field " + name, status) END
+  END
+END CheckOld;
+
+PROCEDURE Change(VAR names: Names; declaration: Source.Node; name: STRING; commit, others: BOOLEAN): INTEGER;
+VAR use, mark, place: Use; y: Symbol; u: Unit; new, empty: Store; added: Page; file: Source.File; limits: Source.Limits; bytes: BYTES; status, node, parsed: INTEGER;
+BEGIN
+  names.refused := FALSE; names.reason := ""; names.node := None; names.file := 0; status := Ok; use := UseAt(names, declaration); bytes := Strings.Encode(name);
+  IF use = NIL THEN
+    IF UnitOf(names, declaration) = NIL THEN status := OtherFile; names.reason := "the node is of none of these files" ELSE status := Fixed; names.reason := "this is no name that is declared" END
+  ELSE CheckOld(names, use, name, bytes, status) END;
+  IF (status = Ok) & ~SameName(use.symbol.word.text, use.symbol.word.start, use.symbol.word.count, bytes, 0, LEN(bytes)) THEN
+    y := use.symbol; MakeStore(new); MakeStore(empty); added := NIL; place := y.first; u := names.data.first;
+    IF (new = NIL) OR (empty = NIL) THEN status := NoSpace END;
+    WHILE (status = Ok) & (u # NIL) DO
+      file := u.file;
+      IF (place # NIL) & (place.unit = u) THEN
+        Source.GetLimits(u.file, limits); parsed := Source.ParseWithin(Renamed(u, y, bytes, place, node), limits, file);
+        IF (parsed = Source.TooLarge) OR (parsed = Source.TooDeep) OR (parsed = Source.NoSpace) THEN Refuse(names, NIL, parsed, "a new file is beyond the limits of the old one", status)
+        ELSE ASSERT(parsed = Source.Ok) END;
+        IF node # None THEN NEW(mark); Keep(empty, mark); IF mark = NIL THEN status := NoSpace ELSE mark.key := u.number; mark.node := node; Insert(empty, added, mark) END END
+      END;
+      IF (status = Ok) & ~AddUnit(new, file, u.path) THEN status := NoSpace END;
+      u := u.next
+    END;
+    IF status = Ok THEN ResolveAll(new); IF new.full THEN status := NoSpace END END;
+    IF status = Ok THEN Compare(names, new, added, name, status) END;
+    IF (status = Ok) & y.exported & ~others THEN Refuse(names, use, Exported, "modules that are not among these files may use it", status) END;
+    IF (status = Ok) & commit THEN Release(names.data); names.data := new ELSE Release(new) END;
+    Release(empty)
+  END
+RETURN status
+END Change;
+
+(* ---- Mentions ---- *)
+
+PROCEDURE IsLetter(b: BYTE): BOOLEAN;
+RETURN (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122) OR (b = 95)
+END IsLetter;
+
+(* The last token of a hint, by its first one. *)
+PROCEDURE EndOfHint(f: Source.File; token: INTEGER): INTEGER;
+VAR n: Source.Node; last: INTEGER;
+BEGIN last := token; IF Source.NodeAt(f, Source.StartOfToken(f, token), n) & (Source.Kind(n) = Source.Hint) THEN last := Source.LastToken(n) END
+RETURN last
+END EndOfHint;
+
+PROCEDURE StepMention(VAR m: Mentions; VAR mention: Mention): BOOLEAN;
+VAR found, name: BOOLEAN; text: BYTES; kind, end, at, i, size: INTEGER;
+BEGIN
+  found := FALSE; size := LEN(m.name);
+  WHILE ~found & (size > 0) & (m.unit # NIL) DO
+    IF m.token >= Source.TokenCount(m.unit.file) THEN m.unit := m.unit.next; m.token := 0; m.at := 0; m.hint := -1
+    ELSE
+      kind := Source.KindOfToken(m.unit.file, m.token); name := kind = T.Name; IF kind = T.Hint THEN m.hint := EndOfHint(m.unit.file, m.token) END;
+      IF name & (m.token <= m.hint) OR (kind = T.Comment) OR (kind = T.Doc) OR (kind = T.LineComment) OR (kind = T.String) OR (kind = T.Block) THEN
+        text := Source.Bytes(m.unit.file); at := Source.StartOfToken(m.unit.file, m.token) + m.at; end := Source.StartOfToken(m.unit.file, m.token + 1);
+        WHILE ~found & (at + size <= end) DO
+          (* Only at the start of a word, so that no letter is looked at twice. *)
+          i := 0; IF (at = 0) OR ~IsLetter(text[at - 1]) THEN WHILE (i < size) & (text[at + i] = m.name[i]) DO INC(i) END END;
+          found := (i = size) & ((at + size = LEN(text)) OR ~IsLetter(text[at + size]));
+          IF found THEN mention.file := m.unit.number; mention.start := at; mention.count := size; Source.Place(m.unit.file, at, mention.place) END; INC(at)
+        END;
+        m.at := at - Source.StartOfToken(m.unit.file, m.token)
+      END;
+      IF ~found THEN INC(m.token); m.at := 0 END
+    END
+  END
+RETURN found
+END StepMention;
+
+END Source.Names.

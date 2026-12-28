@@ -1,0 +1,98 @@
+MODULE Source;
+(* What stands in a literal with the tag ::hex or ::base64, by the rules of DEFINITION.md 1.3, section 6. *)
+IMPORT T := Source.Tokens;
+
+CONST EndOfGroup = 4;
+
+TYPE
+  Encoded = RECORD
+    base64: BOOLEAN;
+    error, at: INTEGER;         (* What is wrong first, and its byte. *)
+    seen: BOOLEAN;              (* There was a character that is no separator. *)
+    edge: INTEGER;              (* The first separator behind the last character, or -1. *)
+    group: INTEGER;             (* Where the present byte or group of four starts. *)
+    inside: INTEGER;            (* The characters of it so far. *)
+    last, lastAt: INTEGER;      (* The value of the last character that is no padding, and its byte. *)
+    pads: INTEGER;              (* In this group. *)
+    done: BOOLEAN               (* There was a group with padding. *)
+  END;
+
+PROCEDURE Wrong(VAR e: Encoded; error, at: INTEGER);
+BEGIN IF e.error = T.Ok THEN e.error := error; e.at := at END
+END Wrong;
+
+(* The value of a digit, or -1. *)
+PROCEDURE DigitOf(b: INTEGER; base64: BOOLEAN): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := -1;
+  IF base64 THEN
+    IF (b >= 65) & (b <= 90) THEN value := b - 65 ELSIF (b >= 97) & (b <= 122) THEN value := b - 71
+    ELSIF (b >= 48) & (b <= 57) THEN value := b + 4 ELSIF b = ORD("+") THEN value := 62 ELSIF b = ORD("/") THEN value := 63 END
+  ELSIF (b >= 48) & (b <= 57) THEN value := b - 48
+  ELSIF (b >= 65) & (b <= 70) OR (b >= 97) & (b <= 102) THEN value := b MOD 32 + 9 END
+RETURN value
+END DigitOf;
+
+PROCEDURE Separate(VAR e: Encoded; at: INTEGER);
+BEGIN
+  IF ~e.seen THEN Wrong(e, EdgeBlank, at)
+  ELSIF ~e.base64 & (e.inside = 1) THEN Wrong(e, OneDigit, e.group)
+  ELSIF e.edge < 0 THEN e.edge := at END
+END Separate;
+
+PROCEDURE Read(VAR e: Encoded; b, at: INTEGER);
+VAR value, loose: INTEGER;
+BEGIN
+  value := DigitOf(b, e.base64); e.seen := TRUE; e.edge := -1;
+  IF b = 92 THEN Wrong(e, HasBackslash, at)
+  ELSIF (value < 0) & ~(e.base64 & (b = ORD("="))) THEN Wrong(e, BadDigit, at)
+  ELSIF e.done OR (value >= 0) & (e.pads > 0) THEN Wrong(e, BehindPadding, at)
+  ELSIF (value < 0) & (e.inside < 2) THEN Wrong(e, BadPadding, at)   (* LIMITS.md#small-steps *)
+  ELSE
+    IF e.inside = 0 THEN e.group := at END;
+    INC(e.inside); IF value < 0 THEN INC(e.pads) ELSE e.last := value; e.lastAt := at END;
+    IF ~e.base64 THEN IF e.inside = 2 THEN e.inside := 0 END
+    ELSIF e.inside = EndOfGroup THEN
+      loose := 1; IF e.pads = 1 THEN loose := 4 ELSIF e.pads = 2 THEN loose := 16 END;
+      IF e.last MOD loose # 0 THEN Wrong(e, LooseBits, e.lastAt) END;
+      e.inside := 0; e.done := e.pads > 0
+    END
+  END
+END Read;
+
+PROCEDURE IsLineBreak(b: INTEGER): BOOLEAN;
+RETURN (b = 10) OR (b = 13)
+END IsLineBreak;
+
+(* Read the lines of a text block without the indentation and the blanks at their ends. The scanner has
+   seen that the layout is right. *)
+PROCEDURE ReadLines(VAR e: Encoded; text: BYTES; at, end: INTEGER);
+VAR margin, last, line, to, i: INTEGER;
+BEGIN
+  last := end; WHILE ~IsLineBreak(text[last - 1]) DO DEC(last) END;     (* The closing line starts here. *)
+  margin := end - last;
+  IF (text[at] = 13) & (text[at + 1] = 10) THEN INC(at, 2) ELSE INC(at) END;
+  WHILE (at < last) & (e.error = T.Ok) DO
+    line := at; WHILE ~IsLineBreak(text[at]) DO INC(at) END;
+    to := at; WHILE (to > line) & ((text[to - 1] = 32) OR (text[to - 1] = 9)) DO DEC(to) END;
+    FOR i := line + margin TO to - 1 DO IF text[i] = 32 THEN Separate(e, i) ELSE Read(e, text[i], i) END END;
+    to := at; IF (text[at] = 13) & (text[at + 1] = 10) THEN INC(at, 2) ELSE INC(at) END;
+    IF at < last THEN Separate(e, to) END
+  END
+END ReadLines;
+
+(* The first thing that is wrong in a quoted token, and its byte. Ok if nothing is. *)
+PROCEDURE CheckEncoded(text: BYTES; start, count: INTEGER; block, base64: BOOLEAN; VAR at: INTEGER): INTEGER;
+VAR e: Encoded; i: INTEGER;
+BEGIN
+  e.base64 := base64; e.edge := -1; e.error := T.Ok;
+  IF block THEN ReadLines(e, text, start + 3, start + count - 3)
+  ELSE FOR i := start + 1 TO start + count - 2 DO IF text[i] = 32 THEN Separate(e, i) ELSE Read(e, text[i], i) END END END;
+  IF e.edge >= 0 THEN Wrong(e, EdgeBlank, e.edge)
+  ELSIF e.inside > 0 THEN IF base64 THEN Wrong(e, OpenGroup, e.group) ELSE Wrong(e, OneDigit, e.group) END END;
+  at := e.at
+RETURN e.error
+END CheckEncoded;
+
+END Source.

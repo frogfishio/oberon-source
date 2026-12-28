@@ -1,0 +1,243 @@
+MODULE Source.Edit;
+(* What goes with a node that is removed, as runs of tokens, and then the bytes
+   of each run with the blanks and the line that are of no use without it. *)
+IMPORT Source, T := Source.Tokens;
+
+(* ---- Tokens ---- *)
+
+PROCEDURE Counting(file: Source.File; i, step: INTEGER): INTEGER;
+BEGIN
+  INC(i, step); WHILE (i >= 0) & (i < Source.TokenCount(file)) & T.IsAside(Source.KindOfToken(file, i)) DO INC(i, step) END;
+  IF i >= Source.TokenCount(file) THEN i := -1 END
+RETURN i
+END Counting;
+
+PROCEDURE IsComment(kind: INTEGER): BOOLEAN;
+RETURN (kind = T.Comment) OR (kind = T.Doc) OR (kind = T.LineComment)
+END IsComment;
+
+(* The number of the node that has a comment at a place, or -1. *)
+PROCEDURE OwnerOf(file: Source.File; token, place: INTEGER; VAR first: INTEGER): INTEGER;
+VAR n: Source.Node; where, number: INTEGER;
+BEGIN
+  number := -1; first := -1;
+  IF IsComment(Source.KindOfToken(file, token)) & Source.Owner(file, Source.StartOfToken(file, token), n, where) & (where = place) THEN
+    number := Source.Number(n); first := Source.FirstToken(n)
+  END
+RETURN number
+END OwnerOf;
+
+(* The first token of the comments right above a token. They belong to a node up to number top that starts with it. *)
+PROCEDURE WithAbove(file: Source.File; token, top: INTEGER): INTEGER;
+VAR i, result, owner, first: INTEGER; n: Source.Node; c: Source.Comments; one: Source.Comment;
+BEGIN
+  i := token - 1; result := token; WHILE (i >= 0) & (Source.KindOfToken(file, i) = T.Blank) DO DEC(i) END;
+  IF i >= 0 THEN
+    owner := OwnerOf(file, i, Source.Above, first);
+    IF (owner >= 0) & (owner <= top) & (first = token) THEN
+      Source.GetNode(file, owner, n); Source.OpenComments(c, n, Source.Above); ASSERT(Source.NextComment(c, one));
+      WHILE Source.StartOfToken(file, i) > one.start DO DEC(i) END; result := i
+    END
+  END
+RETURN result
+END WithAbove;
+
+(* ---- Lists ---- *)
+
+(* The token between the elements of a list, or behind each of them. End if the node is no element of a list. *)
+PROCEDURE SeparatorOf(list, n: Source.Node): INTEGER;
+VAR kind, role, sign: INTEGER;
+BEGIN
+  kind := Source.Kind(n); role := Source.Role(n); sign := T.End;
+  CASE Source.Kind(list) OF
+    Source.Imports, Source.Set, Source.Arguments, Source.Index, Source.HintList: sign := T.Comma
+  | Source.VariableList, Source.FieldList, Source.ParameterList: IF kind = Source.Definition THEN sign := T.Comma END
+  | Source.ArrayType: IF role = Source.Length THEN sign := T.Comma END
+  | Source.Arm: IF role = Source.Label THEN sign := T.Comma END
+  | Source.Constants, Source.Types, Source.Variables, Source.Statements, Source.HintRecord: sign := T.Semicolon
+  | Source.RecordType: IF kind = Source.FieldList THEN sign := T.Semicolon END
+  | Source.Signature: IF kind = Source.ParameterList THEN sign := T.Semicolon END
+  | Source.Hint: IF kind = Source.HintField THEN sign := T.Semicolon END
+  | Source.Module, Source.Procedure: IF (kind = Source.Procedure) OR (kind = Source.Foreign) THEN sign := T.Semicolon END
+  | Source.Case: IF kind = Source.Arm THEN sign := T.Bar END
+  ELSE sign := T.End
+  END
+RETURN sign
+END SeparatorOf;
+
+(* Is there nothing to keep of a list without elements? *)
+PROCEDURE GoesEmpty(kind: INTEGER): BOOLEAN;
+RETURN (kind = Source.VariableList) OR (kind = Source.FieldList) OR (kind = Source.ParameterList) OR (kind = Source.Imports) OR
+  (kind = Source.Constants) OR (kind = Source.Types) OR (kind = Source.Variables) OR (kind = Source.Statements)
+END GoesEmpty;
+
+PROCEDURE SortRemovals(VAR list: Item);
+VAR i: Item;
+BEGIN i := list; WHILE i # NIL DO i.key := i.parent; i.sub := i.node; i := i.next END; Sort(list)
+END SortRemovals;
+
+(* Where all elements of a list go, the list goes in their place. That may leave another list without elements. *)
+PROCEDURE RemoveEmptied(file: Source.File; VAR removals: Item; VAR changed: BOOLEAN);
+VAR list, group, i, one: Item; up, n: Source.Node; more, all, again: BOOLEAN;
+BEGIN
+  changed := FALSE;
+  REPEAT
+    again := FALSE; SortRemovals(removals); list := removals; removals := NIL;
+    WHILE list # NIL DO
+      group := list; i := group; WHILE (i.next # NIL) & (i.next.parent = group.parent) DO i := i.next END;
+      list := i.next; i.next := NIL; all := FALSE;
+      IF group.parent >= 0 THEN
+        Source.GetNode(file, group.parent, up); all := GoesEmpty(Source.Kind(up)); i := group; more := all & Source.First(up, n);
+        WHILE more DO
+          IF (i # NIL) & (i.node = Source.Number(n)) THEN i := i.next
+          ELSIF SeparatorOf(up, n) # T.End THEN all := FALSE END;
+          more := all & Source.Next(n)
+        END
+      END;
+      IF all THEN
+        again := TRUE; i := group.next; group.next := NIL; Release(i); SetNode(group, file, group.parent); group.emptied := TRUE
+      END;
+      i := group; WHILE i # NIL DO one := i; i := i.next; one.next := removals; removals := one END
+    END;
+    changed := changed OR again
+  UNTIL ~again
+END RemoveEmptied;
+
+(* ---- Runs of tokens ---- *)
+
+(* Blanks at the ends of a run are left to SetBytes. *)
+PROCEDURE Cut(file: Source.File; VAR cuts: Item; from: Item; first, last: INTEGER; VAR status: INTEGER);
+BEGIN
+  WHILE (first <= last) & (Source.KindOfToken(file, first) = T.Blank) DO INC(first) END;
+  WHILE (first <= last) & (Source.KindOfToken(file, last) = T.Blank) DO DEC(last) END;
+  IF first <= last THEN
+    Push(cuts, Cutting, from.order, from.node, status); IF status = Ok THEN cuts.first := first; cuts.last := last; cuts.key := first END
+  END
+END Cut;
+
+(* The tokens of one node with its comments, and with the separator behind it. TRUE if there is one. *)
+PROCEDURE CutNode(file: Source.File; i: Item; sign: INTEGER; VAR cuts: Item; VAR status: INTEGER): BOOLEAN;
+VAR at, from, owner, first, kind, number: INTEGER; found, go, asked, more: BOOLEAN; up: Source.Node; c: Source.Comments; one: Source.Comment;
+BEGIN
+  number := i.node; from := WithAbove(file, i.first, number);
+  IF i.emptied THEN
+    (* What is in the list but in none of its elements stays: a heading. *)
+    at := i.first; Source.GetNode(file, number, up); Source.OpenComments(c, up, Source.Every);
+    WHILE Source.NextComment(c, one) DO
+      IF (one.where = Source.Inside) & (one.owner >= number) THEN
+        WHILE Source.StartOfToken(file, at) < one.start DO INC(at) END; IF from < at THEN Cut(file, cuts, i, from, at - 1, status) END; from := at + 1
+      END
+    END
+  END;
+  IF from <= i.last THEN Cut(file, cuts, i, from, i.last, status) END;
+  at := i.last + 1; found := FALSE; go := TRUE; asked := FALSE; more := FALSE;
+  WHILE go & (at < Source.TokenCount(file)) DO
+    kind := Source.KindOfToken(file, at);
+    IF IsComment(kind) THEN
+      (* Behind one token the comments that come After it are the first ones, and have one owner. *)
+      IF ~asked & ~more THEN
+        asked := TRUE; owner := OwnerOf(file, at, Source.After, first); more := (owner >= 0) & (owner <= number) & (first >= i.first);
+        IF more THEN
+          Source.GetNode(file, owner, up); Source.OpenComments(c, up, Source.After);
+          REPEAT UNTIL ~Source.NextComment(c, one) OR (one.start >= Source.StartOfToken(file, at))
+        END
+      END;
+      IF more & (one.start = Source.StartOfToken(file, at)) THEN Cut(file, cuts, i, at, at, status); more := Source.NextComment(c, one) END
+    ELSIF ~T.IsAside(kind) THEN
+      asked := FALSE; go := (kind = sign) & ~found; IF go THEN found := TRUE; Cut(file, cuts, i, at, at, status) END
+    END;
+    INC(at)
+  END;
+  Source.GetNode(file, number, up);
+  IF (Source.Kind(up) = Source.Statements) & Source.Parent(up, up) & ((Source.Kind(up) = Source.Module) OR (Source.Kind(up) = Source.Procedure)) THEN
+    at := Counting(file, i.first, -1); IF (at >= 0) & (Source.KindOfToken(file, at) = T.Begin) THEN Cut(file, cuts, i, at, at, status) END
+  END
+RETURN found
+END CutNode;
+
+(* The removals of one parent, in the order of the text. Behind the last element of a list there is no separator, so
+   that the one behind the last element that stays goes instead. *)
+PROCEDURE CutGroup(file: Source.File; group: Item; VAR cuts: Item; VAR status: INTEGER);
+VAR up, n: Source.Node; more: BOOLEAN; i: Item; kept, sign, at: INTEGER;
+BEGIN
+  i := group;
+  IF group.parent < 0 THEN IF CutNode(file, i, T.End, cuts, status) THEN END
+  ELSE
+    Source.GetNode(file, group.parent, up); more := Source.First(up, n); kept := -1;
+    WHILE more & (i # NIL) DO
+      sign := SeparatorOf(up, n);
+      IF i.node = Source.Number(n) THEN
+        IF ~CutNode(file, i, sign, cuts, status) & (sign # T.End) & (kept >= 0) THEN
+          at := Counting(file, kept, 1); IF Source.KindOfToken(file, at) = sign THEN Cut(file, cuts, i, at, at, status) END; kept := -1
+        END;
+        i := i.next
+      ELSE kept := Source.LastToken(n) END;
+      more := Source.Next(n)
+    END
+  END
+END CutGroup;
+
+(* ---- Bytes ---- *)
+
+PROCEDURE IsBreak(b: BYTE): BOOLEAN;
+RETURN (b = 10) OR (b = 13)
+END IsBreak;
+
+PROCEDURE IsSpace(b: BYTE): BOOLEAN;
+RETURN (b = 32) OR (b = 9)
+END IsSpace;
+
+PROCEDURE IsWordByte(b: BYTE): BOOLEAN;
+RETURN (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122)
+END IsWordByte;
+
+PROCEDURE PastBreak(text: BYTES; at: INTEGER): INTEGER;
+BEGIN INC(at); IF (text[at - 1] = 13) & (at < LEN(text)) & (text[at] = 10) THEN INC(at) END
+RETURN at
+END PastBreak;
+
+(* The bytes of a run of tokens, and what goes with them. floor is the first byte behind the byte order mark. *)
+PROCEDURE SetBytes(text: BYTES; floor: INTEGER; i: Item; file: Source.File);
+VAR start, end, left, right, at: INTEGER; starts, ends, empty: BOOLEAN;
+BEGIN
+  start := Source.StartOfToken(file, i.first); end := Source.StartOfToken(file, i.last + 1);
+  left := start; WHILE (left > floor) & IsSpace(text[left - 1]) DO DEC(left) END;
+  right := end; WHILE (right < LEN(text)) & IsSpace(text[right]) DO INC(right) END;
+  starts := (left = floor) OR IsBreak(text[left - 1]); ends := (right = LEN(text)) OR IsBreak(text[right]);
+  IF starts & ends THEN
+    start := left; end := right; IF end < LEN(text) THEN end := PastBreak(text, end) END;
+    (* An empty line above: those below are not needed. *)
+    at := left; IF at > floor THEN DEC(at); IF (at > floor) & (text[at] = 10) & (text[at - 1] = 13) THEN DEC(at) END END;
+    WHILE (at > floor) & IsSpace(text[at - 1]) DO DEC(at) END; empty := (at = floor) OR IsBreak(text[at - 1]);
+    WHILE empty DO
+      at := end; WHILE (at < LEN(text)) & IsSpace(text[at]) DO INC(at) END;
+      empty := (at < LEN(text)) & IsBreak(text[at]); IF empty THEN end := PastBreak(text, at) END
+    END
+  ELSIF ends THEN start := left
+  ELSIF starts OR (left < start) OR (text[start - 1] = 40) OR (text[start - 1] = 91) OR (text[start - 1] = 123) THEN end := right
+  ELSIF (right = end) & IsWordByte(text[start - 1]) & IsWordByte(text[end]) THEN i.textAt := -1; i.textSize := 1 END;
+  i.start := start; i.end := end
+END SetBytes;
+
+(* From the removals to the bytes that go. *)
+PROCEDURE CutAll(file: Source.File; VAR removals, cuts: Item; VAR status: INTEGER);
+VAR group, i, next: Item; text: BYTES; floor: INTEGER; joined: BOOLEAN;
+BEGIN
+  SortRemovals(removals); group := removals;
+  WHILE (group # NIL) & (status = Ok) DO
+    i := group; WHILE (i.next # NIL) & (i.next.parent = group.parent) DO i := i.next END;
+    next := i.next; CutGroup(file, group, cuts, status); group := next
+  END;
+  Sort(cuts); text := Source.Bytes(file); floor := 0; IF Source.KindOfToken(file, 0) = T.Mark THEN floor := 3 END;
+  i := cuts;
+  WHILE i # NIL DO
+    REPEAT
+      next := i.next;
+      joined := (next # NIL) & ((next.first <= i.last + 1) OR (next.first = i.last + 2) & (Source.KindOfToken(file, i.last + 1) = T.Blank));
+      IF joined THEN IF next.last > i.last THEN i.last := next.last END; i.next := next.next; FREE(next) END
+    UNTIL ~joined;
+    SetBytes(text, floor, i, file); i := i.next
+  END
+END CutAll;
+
+END Source.Edit.

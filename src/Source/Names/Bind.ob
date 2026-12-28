@@ -1,0 +1,290 @@
+MODULE Source.Names;
+(* From names to declarations. First everything is declared, then every name is looked up that needs no type.
+   A declaration counts in its whole block, also in front of it: the compiler refuses a use there. *)
+IMPORT Source, T := Source.Tokens;
+
+PROCEDURE Predeclare(s: Store);
+CONST All = """
+  ABS ODD LEN LSL ASR ROR FLOOR FLT ORD CHR BITS STR INC DEC INCL EXCL NEW FREE ASSERT PACK UNPK
+  BOOLEAN BYTE CHAR INTEGER REAL SET INT32 UINT32 UINT64 STRING BYTES CSTRING
+  """::bytes;
+VAR text: BYTES; i, start: INTEGER; y: Symbol; w: Word;
+BEGIN
+  text := BYTES(All); s.prelude := MakeScope(s, NIL, Block, None, 0, NIL, NIL); i := 0;
+  WHILE (s.prelude # NIL) & ~s.full & (i < LEN(text)) DO
+    start := i; WHILE (i < LEN(text)) & (text[i] > 32) DO INC(i) END;
+    IF i > start THEN
+      w := FindWord(s, text, start, i - start, TRUE); NEW(y); Keep(s, y);
+      IF (y # NIL) & (w # NIL) THEN
+        y.kind := OfLanguage; y.module := NIL; y.unit := NIL; y.node := start; y.type := None; y.start := start; AddSymbol(s, y, w, s.prelude)
+      END
+    END;
+    INC(i)
+  END
+END Predeclare;
+
+(* ---- Declarations ---- *)
+
+PROCEDURE KindFor(parent: INTEGER): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  CASE parent OF
+    Source.Constant: kind := OfConstant
+  | Source.TypeDeclaration: kind := OfType
+  | Source.ParameterList: kind := OfParameter
+  | Source.FieldList: kind := OfField
+  | Source.Procedure, Source.Foreign: kind := OfProcedure
+  ELSE kind := OfVariable
+  END
+RETURN kind
+END KindFor;
+
+(* The module of a file. Its first part has the declaration of the module itself. *)
+PROCEDURE OpenModule(s: Store; u: Unit);
+VAR root, path: Source.Node; m: Module; y: Symbol; found: BOOLEAN;
+BEGIN
+  Source.Root(u.file, root); found := Source.Child(root, Source.Naming, path); m := ModuleOf(s, u, path);
+  IF m # NIL THEN
+    u.module := m; m.read := TRUE; u.imports := MakeScope(s, u, Block, None, 0, s.prelude, m);
+    IF found & (m.scope # NIL) THEN
+      IF m.self = NIL THEN
+        NEW(y); Keep(s, y);
+        IF y # NIL THEN
+          y.kind := OfModule; y.word := m.word; y.scope := NIL; y.module := m; y.unit := u; y.node := Source.Number(path); y.type := None; y.exported := TRUE; y.twice := FALSE;
+          y.start := Source.Start(path)
+        END;
+        m.self := y
+      END;
+      Note(s, u, Source.Number(path), Source.LastToken(path), m.self, NIL, TRUE)
+    END
+  END
+END OpenModule;
+
+PROCEDURE DeclareImport(s: Store; u: Unit; n: Source.Node);
+VAR name, path: Source.Node; y: Symbol; token: INTEGER; alias: BOOLEAN;
+BEGIN
+  path := n; alias := Source.First(n, name) & (Source.Kind(name) = Source.Name);
+  IF alias THEN token := Source.FirstToken(name); path := name; alias := Source.Next(path) ELSE token := Source.LastToken(n); path := name END;
+  IF (Source.Kind(path) = Source.Path) & (Source.KindOfToken(u.file, token) = T.Name) THEN
+    y := Declare(s, u, u.imports, OfImport, Source.Number(n), token, None);
+    IF y # NIL THEN
+      y.module := ModuleOf(s, u, path); Note(s, u, Source.Number(n), token, y, NIL, TRUE);
+      IF alias THEN Note(s, u, Source.Number(name), token, y, NIL, TRUE) END
+    END
+  END
+END DeclareImport;
+
+PROCEDURE DeclareAll(s: Store; u: Unit);
+VAR n, up, type: Source.Node; w: Source.Walker; top, scope: Scope; y: Symbol; kind, parent, list, typeOf: INTEGER;
+BEGIN
+  Source.Root(u.file, n); Source.Walk(n, w); top := u.module.scope; list := None; typeOf := None;
+  WHILE ~s.full & Source.Step(w, n) DO
+    kind := Source.Kind(n); WHILE (top.unit # NIL) & (top.last < Source.FirstToken(n)) DO top := top.outer END;
+    IF kind = Source.Hint THEN Source.Skip(w)
+    ELSIF kind = Source.Import THEN DeclareImport(s, u, n)
+    ELSIF (kind = Source.Procedure) OR (kind = Source.Foreign) THEN
+      scope := MakeScope(s, u, Block, Source.Number(n), Source.LastToken(n), top, u.module); IF scope # NIL THEN top := scope END
+    ELSIF kind = Source.RecordType THEN
+      scope := MakeScope(s, u, Record, Source.Number(n), Source.LastToken(n), top, u.module); IF scope # NIL THEN top := scope END
+    ELSIF (kind = Source.Signature) & Source.Parent(n, up) & (Source.Kind(up) = Source.ProcedureType) THEN
+      scope := MakeScope(s, u, Parameters, Source.Number(n), Source.LastToken(n), top, u.module); IF scope # NIL THEN top := scope END
+    ELSIF (kind = Source.Definition) & Source.Parent(n, up) THEN
+      parent := Source.Kind(up); scope := top; IF (parent = Source.Procedure) OR (parent = Source.Foreign) THEN scope := top.outer END;
+      IF Source.Number(up) # list THEN
+        list := Source.Number(up); typeOf := None;
+        IF (parent # Source.Constant) & (scope = top) & Source.Child(up, Source.TypeOf, type) THEN typeOf := Source.Number(type) END
+      END;
+      y := Declare(s, u, scope, KindFor(parent), Source.Number(n), Source.FirstToken(n), typeOf);
+      IF y # NIL THEN
+        y.exported := Source.IsExported(n); IF scope # top THEN top.owner := y END;
+        Note(s, u, Source.Number(n), Source.FirstToken(n), y, NIL, TRUE)
+      END
+    END
+  END
+END DeclareAll;
+
+(* The name of an import can be none that its module has. *)
+PROCEDURE CheckImports(s: Store);
+VAR t: Thing; y, other: Symbol; u: Unit;
+BEGIN
+  t := s.things;
+  WHILE t # NIL DO
+    IF t IS Symbol THEN
+      y := t(Symbol);
+      IF y.kind = OfImport THEN
+        u := y.unit; other := SymbolIn(y.word, u.module.scope);
+        IF other # NIL THEN other.twice := TRUE; y.twice := TRUE END
+      END
+    END;
+    t := t.older
+  END
+END CheckImports;
+
+(* ---- Names ---- *)
+
+(* What a word is outside of all procedures. *)
+PROCEDURE FindOutside(s: Store; u: Unit; w: Word): Symbol;
+VAR y: Symbol;
+BEGIN
+  y := SymbolIn(w, u.module.scope); IF y = NIL THEN y := SymbolIn(w, u.imports) END; IF y = NIL THEN y := SymbolIn(w, s.prelude) END
+RETURN y
+END FindOutside;
+
+(* A name as it is seen from a block: the nearest one outwards. *)
+PROCEDURE FindName(s: Store; u: Unit; from: Scope; text: BYTES): Symbol;
+VAR c: Scope; y: Symbol; w: Word;
+BEGIN
+  w := FindWord(s, text, 0, LEN(text), FALSE); c := from; y := NIL;
+  WHILE (y = NIL) & (c # NIL) & (c # u.module.scope) DO IF c.kind = Block THEN y := SymbolIn(w, c) END; c := c.outer END;
+  IF y = NIL THEN y := FindOutside(s, u, w) END
+RETURN y
+END FindName;
+
+(* While all names of a file are looked up, each word knows what it is in the procedures around the place. These two are
+   for the start and the end of a procedure. *)
+PROCEDURE Show(c: Scope);
+VAR y: Symbol;
+BEGIN y := c.symbols; WHILE y # NIL DO y.hidden := y.word.nearest; y.word.nearest := y; y := y.next END
+END Show;
+
+PROCEDURE Hide(c: Scope);
+VAR y: Symbol;
+BEGIN y := c.symbols; WHILE y # NIL DO y.word.nearest := y.hidden; y := y.next END
+END Hide;
+
+(* The name of a token, for a place in the innermost procedure, or, if not is no NIL, outside of that one. *)
+PROCEDURE FindToken(s: Store; u: Unit; not: Scope; token: INTEGER): Symbol;
+VAR start: INTEGER; w: Word; y: Symbol;
+BEGIN
+  start := Source.StartOfToken(u.file, token); w := FindWord(s, Source.Bytes(u.file), start, Source.StartOfToken(u.file, token + 1) - start, FALSE); y := NIL;
+  IF w # NIL THEN y := w.nearest; IF (y # NIL) & (y.scope = not) THEN y := y.hidden END END;
+  IF y = NIL THEN y := FindOutside(s, u, w) END
+RETURN y
+END FindToken;
+
+(* The block that a node is in. The types of a procedure's parameters are looked up outside of it, and so is its name. *)
+PROCEDURE BlockOf(u: Unit; n: Source.Node): Scope;
+VAR result: Scope; at: Source.Node; from: INTEGER;
+BEGIN
+  result := NIL; at := n; from := Source.None;
+  REPEAT
+    IF ((Source.Kind(at) = Source.Procedure) OR (Source.Kind(at) = Source.Foreign)) & (from # Source.Signature) & (from # Source.Definition) THEN
+      result := FindScope(u, Source.Number(at))
+    END;
+    from := Source.Kind(at)
+  UNTIL (result # NIL) OR ~Source.Parent(at, at);
+  IF result = NIL THEN result := u.module.scope END
+RETURN result
+END BlockOf;
+
+(* The second name of M.T, or of M.x in an expression. *)
+PROCEDURE NoteMember(s: Store; u: Unit; node, token: INTEGER; import: Symbol);
+VAR m: Module; start: INTEGER;
+BEGIN
+  IF (import = NIL) OR (import.kind # OfImport) THEN Note(s, u, node, token, NIL, NIL, FALSE)
+  ELSE
+    m := import.module; start := Source.StartOfToken(u.file, token);
+    IF m.read THEN
+      Note(s, u, node, token, FindSymbol(s, m.scope, Source.Bytes(u.file), start, Source.StartOfToken(u.file, token + 1) - start), NIL, FALSE)
+    ELSE Note(s, u, node, token, NIL, m, FALSE) END
+  END
+END NoteMember;
+
+PROCEDURE NotePath(s: Store; u: Unit; n: Source.Node);
+VAR m: Module; up: Source.Node;
+BEGIN
+  IF Source.Parent(n, up) & (Source.Kind(up) = Source.Import) THEN
+    m := ModuleOf(s, u, n);
+    IF m # NIL THEN
+      IF m.read THEN Note(s, u, Source.Number(n), Source.LastToken(n), m.self, NIL, FALSE)
+      ELSE Note(s, u, Source.Number(n), Source.LastToken(n), NIL, m, FALSE) END
+    END
+  ELSIF Source.Role(n) = Source.Closing THEN Note(s, u, Source.Number(n), Source.LastToken(n), u.module.self, NIL, FALSE) END
+END NotePath;
+
+PROCEDURE LookUpAll(s: Store; u: Unit);
+VAR n, up, child: Source.Node; w: Source.Walker; block, not: Scope; y: Symbol; kind, outside, first: INTEGER;
+BEGIN
+  Source.Root(u.file, n); Source.Walk(n, w); block := u.module.scope; outside := -1;
+  WHILE ~s.full & Source.Step(w, n) DO
+    kind := Source.Kind(n); first := Source.FirstToken(n);
+    WHILE (block.unit # NIL) & ((block.last < first) OR (block.kind # Block)) DO IF block.kind = Block THEN Hide(block) END; block := block.outer END;
+    not := NIL; IF first <= outside THEN not := block END;
+    IF kind = Source.Hint THEN Source.Skip(w)
+    ELSIF (kind = Source.Procedure) OR (kind = Source.Foreign) THEN block := FindScope(u, Source.Number(n)); Show(block)
+    ELSIF kind = Source.Signature THEN IF (first > outside) & Source.Parent(n, up) & (Source.Kind(up) # Source.ProcedureType) THEN outside := Source.LastToken(n) END
+    ELSIF kind = Source.Path THEN NotePath(s, u, n)
+    ELSIF kind = Source.Qualified THEN
+      IF Source.First(n, child) THEN
+        y := FindToken(s, u, not, first); Note(s, u, Source.Number(child), first, y, NIL, FALSE);
+        IF Source.Next(child) THEN NoteMember(s, u, Source.Number(child), Source.FirstToken(child), y) END
+      END
+    ELSIF (kind = Source.Designator) & Source.First(n, child) & (Source.Kind(child) = Source.Name) THEN
+      y := FindToken(s, u, not, first);
+      IF (y # NIL) & (y.kind = OfImport) THEN
+        Note(s, u, Source.Number(child), first, y, NIL, FALSE);
+        IF Source.Next(child) & (Source.Kind(child) = Source.Field) & ~Source.IsBroken(child) THEN NoteMember(s, u, Source.Number(child), Source.LastToken(child), y) END
+      END
+    ELSIF (kind = Source.Name) & (FindUse(u, Source.Number(n)) = NIL) THEN
+      IF Source.Role(n) = Source.Closing THEN
+        y := block.owner;
+        IF (y # NIL) & ~SameName(y.word.text, y.word.start, y.word.count, Source.Bytes(u.file), Source.Start(n), Source.Count(n)) THEN y := NIL END
+      ELSE y := FindToken(s, u, not, first) END;
+      Note(s, u, Source.Number(n), first, y, NIL, FALSE)
+    END
+  END;
+  WHILE block.unit # NIL DO IF block.kind = Block THEN Hide(block) END; block := block.outer END
+END LookUpAll;
+
+(* ---- All ---- *)
+
+PROCEDURE IsBehind(a, b: Use): BOOLEAN;
+RETURN (a.unit.number > b.unit.number) OR (a.unit.number = b.unit.number) & (a.token > b.token)
+END IsBehind;
+
+(* The uses of a symbol in the order of the files and their texts. *)
+PROCEDURE SortUses(VAR first, last: Use);
+VAR size, i, j, merges: INTEGER; p, q, e, list, tail: Use; sorted: BOOLEAN;
+BEGIN
+  p := first; sorted := TRUE; WHILE sorted & (p # NIL) & (p.next # NIL) DO sorted := ~IsBehind(p, p.next); p := p.next END;
+  size := 1; merges := 2; list := first;
+  WHILE ~sorted & (merges > 1) DO
+    p := list; list := NIL; tail := NIL; merges := 0;
+    WHILE p # NIL DO
+      INC(merges); q := p; i := 0; WHILE (i < size) & (q # NIL) DO q := q.next; INC(i) END; j := size;
+      WHILE (i > 0) OR (j > 0) & (q # NIL) DO
+        IF (i > 0) & ((j = 0) OR (q = NIL) OR ~IsBehind(p, q)) THEN e := p; p := p.next; DEC(i) ELSE e := q; q := q.next; DEC(j) END;
+        IF tail = NIL THEN list := e ELSE tail.next := e END; tail := e
+      END;
+      p := q
+    END;
+    tail.next := NIL; size := 2 * size
+  END;
+  IF ~sorted THEN first := list; last := tail END
+END SortUses;
+
+PROCEDURE Finish(s: Store);
+VAR t: Thing; u: Unit; use: Use;
+BEGIN
+  t := s.things; WHILE t # NIL DO IF t IS Symbol THEN SortUses(t(Symbol).first, t(Symbol).last) END; t := t.older END;
+  u := s.first;
+  WHILE u # NIL DO
+    use := u.first; WHILE use # NIL DO IF use.symbol # NIL THEN use.meaning := MeaningOf(use.symbol) END; use := use.following END;
+    u := u.next
+  END
+END Finish;
+
+PROCEDURE ResolveAll(s: Store);
+VAR u: Unit;
+BEGIN
+  Empty(s); Predeclare(s);
+  u := s.first; WHILE ~s.full & (u # NIL) DO OpenModule(s, u); IF ~s.full THEN DeclareAll(s, u) END; u := u.next END;
+  IF ~s.full THEN CheckImports(s) END;
+  u := s.first; WHILE ~s.full & (u # NIL) DO LookUpAll(s, u); u := u.next END;
+  IF ~s.full THEN OrderRecords(s) END;
+  u := s.first; WHILE ~s.full & (u # NIL) DO LookUpFields(s, u); u := u.next END;
+  IF ~s.full THEN Finish(s) END;
+  s.resolved := ~s.full
+END ResolveAll;
+
+END Source.Names.

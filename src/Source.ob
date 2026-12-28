@@ -1,0 +1,470 @@
+(** Oberon-07z source as a tree that keeps every byte, every comment and every place. Parse reads a text. Root, First and Next go through
+    the tree, or Walk and Step through all of it. Source.Edit changes a file, and Source.Names tells what names mean. *)
+MODULE Source;
+IMPORT T := Source.Tokens;
+
+CONST
+  (* What Parse returns. Below, no two groups of numbers share one, so that a kind is never equal to a role, a token or a
+     mistake: only results, here and in Source.Edit and Source.Names, start from 0 again. *)
+  (** The text follows the grammar. *)
+  Ok* = 0;
+  (** There are mistakes. The file is complete all the same: see GetMistake. *)
+  Syntax* = 1;
+  (** More bytes than the limits allow. *)
+  TooLarge* = 2;
+  (** More things inside each other than the limits allow. *)
+  TooDeep* = 3;
+  (** Out of memory. *)
+  NoSpace* = 4;
+
+  (* Versions of the language, for Limits. *)
+  (** Oberon 1.2. *)
+  Version12* = 1200;
+  (** Oberon 1.3: also the tags ::hex and ::base64. *)
+  Version13* = 1300;
+  (** The newest one that this library knows. *)
+  Newest* = Version13;
+
+  (** The largest text. *)
+  MaxBytes* = 4294967295;       (* A place in a file has four bytes in the tables. *)   (* LIMITS.md#places-of-four-bytes *)
+
+  (* Kinds of nodes. *)
+  (** No node: what the other calls give when there is none. *)
+  None* = 0;
+  (** A kind: words and signs that fit nowhere. *)
+  Error* = 1;
+
+  (** A kind: the whole text. In it: [Hint] Path [Imports] {Constants | Types | Variables | Procedure | Foreign} [Statements] Path.
+      So it is written at each kind what is in it: [x] may be missing, and {x} is there any number of times. *)
+  Module* = 2;
+  (** A kind: the name of a module, such as Net.Http. NameOf gives it. *)
+  Path* = 3;
+  (** A kind: IMPORT with {Import}. *)
+  Imports* = 4;
+  (** A kind: F := IO.Files, or IO.Files alone. In it: [Name] Path. *)
+  Import* = 5;
+  (** A kind: CONST with {Constant}. *)
+  Constants* = 6;
+  (** A kind: Size = 4. In it: Definition expression. *)
+  Constant* = 7;
+  (** A kind: TYPE with {TypeDeclaration}. *)
+  Types* = 8;
+  (** A kind: List = POINTER TO Item. In it: {Hint} Definition type. *)
+  TypeDeclaration* = 9;
+  (** A kind: VAR with {VariableList}. *)
+  Variables* = 10;
+  (** A kind: a, b: INTEGER. In it: {Definition} type. *)
+  VariableList* = 11;
+  (** A kind: a name where it is declared, with its star. *)
+  Definition* = 12;
+  (** A kind: a procedure. In it: {Hint} Definition [Signature] {Constants | Types | Variables | Procedure} [Statements]
+      [expression] Name. The expression is what it returns, and the Name stands behind END. *)
+  Procedure* = 13;
+  (** A kind: EXTERN "C" PROCEDURE getpid(): INT32. In it: String Definition [Signature] [String]. *)
+  Foreign* = 14;
+  (** A kind: (a, b: INTEGER; VAR c: CHAR): BOOLEAN. In it: {ParameterList} [type]. *)
+  Signature* = 15;
+  (** A kind: VAR c: CHAR in a Signature. In it: {Definition} type. *)
+  ParameterList* = 16;
+
+  (** A kind: one name that is used, not declared. *)
+  Name* = 20;
+  (** A kind: Files.Report, where only a type or a label can stand. In it: Name Name. In other places it is a Designator. *)
+  Qualified* = 21;
+  (** A kind: ARRAY 3, 4 OF CHAR. In it: {expression} type. *)
+  ArrayType* = 22;
+  (** A kind: ARRAY OF CHAR. In it: type. *)
+  OpenArray* = 23;
+  (** A kind: RECORD (Base) a, b: CHAR END. In it: [type] {FieldList}. *)
+  RecordType* = 24;
+  (** A kind: a, b: CHAR in a RecordType. In it: {Definition} type. *)
+  FieldList* = 25;
+  (** A kind: POINTER TO Item. In it: type. *)
+  PointerType* = 26;
+  (** A kind: PROCEDURE (a: CHAR) as a type. In it: [Signature]. *)
+  ProcedureType* = 27;
+
+  (** A kind: {statement}, behind BEGIN, THEN, DO, ELSE, REPEAT or the : of an Arm. *)
+  Statements* = 30;
+  (** A kind: a := b + 1. In it: expression expression. *)
+  Assignment* = 31;
+  (** A kind: Go or Go(1). In it: Name or Designator. *)
+  Call* = 32;
+  (** A kind: DEFER Close(f). In it: Call. *)
+  Defer* = 33;
+  (** A kind: IF. In it: a Branch for IF and for each ELSIF, and [Else]. *)
+  If* = 34;
+  (** A kind: WHILE. In it: a Branch for WHILE and for each ELSIF. *)
+  While* = 35;
+  (** A kind: a condition with what is done then. In it: expression [Statements]. *)
+  Branch* = 36;
+  (** A kind: ELSE. In it: [Statements]. *)
+  Else* = 37;
+  (** A kind: CASE. In it: expression {Arm} [Else]. *)
+  Case* = 38;
+  (** A kind: 1, 3..5: Go in a CASE. In it: {expression | Range | type} [Statements]. *)
+  Arm* = 39;
+  (** A kind: REPEAT. In it: [Statements] expression. *)
+  Repeat* = 40;
+  (** A kind: FOR. In it: Name expression expression [expression] [Statements]. The third expression is that behind BY. *)
+  For* = 41;
+
+  (* Expressions. *)
+  Integer* = 50; Real* = 51;
+  (** A kind: a character by its number, 41X. *)
+  Character* = 52;
+  (** A kind: a literal in quotes or a text block, with its tag. *)
+  String* = 53;
+  Nil* = 54; Boolean* = 55;
+  (** A kind: {1, 3..5}. In it: {expression | Range}. *)
+  Set* = 56;
+  (** A kind: 3..5 in a Set or an Arm. In it: expression expression. *)
+  Range* = 57;
+  (** A kind: an expression in parentheses. *)
+  Group* = 58;
+  (** A kind: ~a. In it: expression. *)
+  Not* = 59;
+  (** A kind: -a or +a in front of the first term. In it: expression. *)
+  Sign* = 60;
+  (** A kind: a * b DIV c. In it: two or more expressions, with * / DIV MOD or & between them: see Operator. *)
+  Product* = 61;
+  (** A kind: a + b - c. In it: two or more expressions, with + - or OR between them: see Operator. *)
+  Sum* = 62;
+  (** A kind: a < b or a IN s. In it: expression expression. *)
+  Relation* = 63;
+  (** A kind: a IS T. In it: expression type. *)
+  TypeTest* = 64;
+  (** A kind: a name with something behind it, a[1].b^. In it: expression {Field | Index | Dereference | Arguments}. The first is a
+      Name. A.b may also be a module and what it exports: only the names that are declared can tell, see Source.Names. *)
+  Designator* = 65;
+  (** A kind: .b in a Designator. NameOf gives b. *)
+  Field* = 66;
+  (** A kind: [1, 2] in a Designator. In it: {expression}. *)
+  Index* = 67;
+  (** A kind: ^ in a Designator. *)
+  Dereference* = 68;
+  (** A kind: (1, a) behind a Designator. In it: {expression | type}. One name alone may be a type guard. *)
+  Arguments* = 69;
+
+  (** A kind: @hint(a.b; c = 1). In it: Path {HintField}. *)
+  Hint* = 80;
+  (** A kind: c = 1 in a Hint. In it: a Name and its data. *)
+  HintField* = 81;
+  (** A kind: [1, 2] in a Hint. In it: {data}. *)
+  HintList* = 82;
+  (** A kind: {a = 1; b = 2} in a Hint. In it: {HintField}. *)
+  HintRecord* = 83;
+
+  (* What a node is for the node that it is in. *)
+  (** A role: nothing special, such as one of many in a list. *)
+  Whole* = 101;
+  (** A role: the name that is declared. *)
+  Naming* = 102;
+  (** A role: the value of a constant, an assignment or a hint, and what a function returns. *)
+  Value* = 103;
+  (** A role: the type of variables, fields or parameters, that of a declaration in TYPE, and what a pointer points to. *)
+  TypeOf* = 104;
+  (** A role: a length of an array. *)
+  Length* = 105;
+  (** A role: the type of the elements of an array. *)
+  Element* = 106;
+  (** A role: the type that a record extends. *)
+  Base* = 107;
+  (** A role: the type of what a function returns. *)
+  Result* = 108;
+  (** A role: what stands behind IF, ELSIF, WHILE, UNTIL and CASE. *)
+  Condition* = 109;
+  (** A role: the statements of a node. *)
+  Body* = 110;
+  (** A role: a label of an Arm. *)
+  Label* = 111;
+  (** A role: what an assignment changes, and the variable of FOR. *)
+  Target* = 112;
+  (** A role: the first value of FOR. *)
+  From* = 113;
+  (** A role: the last value of FOR. *)
+  To* = 114;
+  (** A role: the step of FOR. *)
+  By* = 115;
+  (** A role: the first part of a Relation, a TypeTest or a Range. *)
+  Left* = 116;
+  (** A role: the second part of a Relation, a TypeTest or a Range. *)
+  Right* = 117;
+  (** A role: "C" of a Foreign. *)
+  Convention* = 118;
+  (** A role: the name that the linker knows, of a Foreign. *)
+  LinkName* = 119;
+  (** A role: the name behind END. *)
+  Closing* = 120;
+
+  (* What is wrong. The numbers from 301 to 319 are in Source.Tokens. *)
+  (** A mistake: another word or sign must stand here. wanted is its kind in Source.Tokens. The numbers from 301 to 319 are in
+      Source.Tokens too. Explain has a sentence for each. A later 1.x may add
+      some: a CASE over them needs an ELSE. *)
+  Expected* = 332;
+  ExpectedName* = 333; ExpectedModuleName* = 334; ExpectedExpression* = 335; ExpectedType* = 336; ExpectedStatement* = 337;
+  ExpectedCall* = 338; ExpectedVariable* = 339; ExpectedBecomes* = 340; ExpectedLabel* = 341; ExpectedAfterLabel* = 342;
+  ExpectedField* = 343; ExpectedParameter* = 344; ExpectedString* = 345; ExpectedHintName* = 346; ExpectedHintData* = 347;
+  ExpectedHinted* = 348; ExpectedEnd* = 349;
+  (** A mistake: the name behind END is not that of the start. *)
+  WrongClosing* = 350;
+  OpenArrayHere* = 351; ForeignInside* = 352; ExportInside* = 353;
+  UnknownTag* = 354; LooseTag* = 355; EmptyTag* = 356; TaggedForeign* = 357;
+  (** A mistake in a ::hex or ::base64 literal, as all from here on. wanted is 16 or 64. *)
+  BadDigit* = 358;
+  EdgeBlank* = 359; HasBackslash* = 360;
+  (** A mistake: half a byte. *)
+  OneDigit* = 361;
+  (** A mistake: fewer than four characters at the end. *)
+  OpenGroup* = 362;
+  BadPadding* = 363; BehindPadding* = 364;
+  (** A mistake: the last character says more than the last byte can hold. *)
+  LooseBits* = 365;
+
+  (* Sizes and places in the tables. *)
+  TokenSize = 5;          (* Kind and start. *)
+  NodeSize = 13;          (* Kind, first and last token, first child. *)
+  LinkSize = 8;           (* Parent and next sibling, from the last node to the first. *)
+  MistakeSize = 17;       (* Code, start, end, what was wanted, token. *)
+  PlaceSize = 12;         (* Start, line and column of every PlaceStep-th token. *)
+  PlaceStep = 64;
+  FirstMistake = 300;     (* A mistake is in the table without it. *)
+  Broken = 128;           (* Added to the kind of a node with a mistake in itself. *)
+  Nothing = 4294967295;   (* No node, no token. *)
+
+TYPE
+  (** A line and a column, both from 1. Columns are counted in characters. *)
+  Position* = T.Position;
+
+  (** What a text may be: see Defaults. bytes is its size, at most MaxBytes, depth is how many things may be inside each other, and
+      version is Version12 or Version13. *)
+  Limits* = RECORD bytes*, depth*, version*: INTEGER END;
+
+  (** A text with its tree. It is a plain value: a copy costs nothing, and nothing needs closing. *)
+  File* = RECORD
+    (* The tables are one value, one behind the other: tokens, nodes, links, places, mistakes. *)
+    text, tables: BYTES;
+    size: INTEGER;        (* Of the text. *)
+    print: INTEGER;       (* A number made of all bytes of the text. *)
+    limits: Limits;       (* Those it was read with. *)
+    tokens, nodes, mistakes, places: INTEGER;         (* How many there are. *)
+    nodesAt, linksAt, placesAt, mistakesAt: INTEGER   (* Where they start. The tokens are first. *)
+  END;
+
+  (** A part of a file: a module, a procedure, a name. It has its file in it, and is a plain value too. *)
+  Node* = RECORD file: File; at, kind: INTEGER END;
+
+  (** What a node is, in numbers alone: Kind, Role, Operator, FirstToken and LastToken. To look at every node of a file it is quicker
+      than a Node, which has its file in it. *)
+  Facts* = RECORD
+    kind*, role*, operator*: INTEGER;
+    first*, last*: INTEGER
+  END;
+
+  (** One mistake: what it is, its bytes, and its place. wanted is a kind of Source.Tokens if code is Expected. Explain says it in
+      words. *)
+  Mistake* = RECORD
+    code*: INTEGER;
+    start*, count*: INTEGER;
+    place*: Position;
+    wanted*: INTEGER;
+    found, name: STRING            (* What stands there, and the name that should. *)
+  END;
+
+(* Give a value away, so that whoever gets it holds the only reference. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Take;
+
+PROCEDURE Read4(data: BYTES; at: INTEGER): INTEGER;
+RETURN data[at] + 256 * data[at + 1] + 65536 * data[at + 2] + 16777216 * data[at + 3]
+END Read4;
+
+(* ---- Tokens of a file ---- *)
+
+PROCEDURE TokenKind(f: File; i: INTEGER): INTEGER;
+RETURN f.tables[TokenSize * i]
+END TokenKind;
+
+PROCEDURE TokenStart(f: File; i: INTEGER): INTEGER;
+VAR start: INTEGER;
+BEGIN IF i < f.tokens THEN start := Read4(f.tables, TokenSize * i + 1) ELSE start := f.size END
+RETURN start
+END TokenStart;
+
+(* The token with a byte in it. *)
+PROCEDURE TokenAt(f: File; byte: INTEGER): INTEGER;
+VAR low, high, middle: INTEGER;
+BEGIN
+  low := 0; high := f.tokens;
+  WHILE high - low > 1 DO
+    middle := (low + high) DIV 2; IF TokenStart(f, middle) <= byte THEN low := middle ELSE high := middle END
+  END
+RETURN low
+END TokenAt;
+
+(* The nearest token before or behind one that is no blank and no comment, or -1. *)
+PROCEDURE Before(f: File; i: INTEGER): INTEGER;
+BEGIN
+  DEC(i); WHILE (i >= 0) & T.IsAside(TokenKind(f, i)) DO DEC(i) END
+RETURN i
+END Before;
+
+PROCEDURE Behind(f: File; i: INTEGER): INTEGER;
+BEGIN
+  INC(i); WHILE (i < f.tokens) & T.IsAside(TokenKind(f, i)) DO INC(i) END;
+  IF i >= f.tokens THEN i := -1 END
+RETURN i
+END Behind;
+
+(* ---- Nodes of a file ---- *)
+
+PROCEDURE FirstTokenOf(f: File; node: INTEGER): INTEGER;
+RETURN Read4(f.tables, f.nodesAt + NodeSize * node + 1)
+END FirstTokenOf;
+
+PROCEDURE LastTokenOf(f: File; node: INTEGER): INTEGER;
+RETURN Read4(f.tables, f.nodesAt + NodeSize * node + 5)
+END LastTokenOf;
+
+PROCEDURE FirstChildOf(f: File; node: INTEGER): INTEGER;
+RETURN Read4(f.tables, f.nodesAt + NodeSize * node + 9)
+END FirstChildOf;
+
+PROCEDURE ParentOf(f: File; node: INTEGER): INTEGER;
+RETURN Read4(f.tables, f.linksAt + LinkSize * (f.nodes - 1 - node))
+END ParentOf;
+
+PROCEDURE NextOf(f: File; node: INTEGER): INTEGER;
+RETURN Read4(f.tables, f.linksAt + LinkSize * (f.nodes - 1 - node) + 4)
+END NextOf;
+
+PROCEDURE KindOf(f: File; node: INTEGER): INTEGER;
+RETURN f.tables[f.nodesAt + NodeSize * node] MOD Broken
+END KindOf;
+
+(* Let n be another node of its file, or none. *)
+PROCEDURE Go(VAR n: Node; to: INTEGER): BOOLEAN;
+VAR empty: File;
+BEGIN
+  IF to = Nothing THEN n.kind := None; n.at := 0; n.file := empty ELSE n.at := to; n.kind := KindOf(n.file, to) END
+RETURN to # Nothing
+END Go;
+
+(* ---- Reading a tree ---- *)
+
+(** The module. Every file has one, if only an empty one. *)
+PROCEDURE Root*(f: File; VAR n: Node);
+BEGIN
+  n.file := f; n.kind := None; n.at := 0;
+  IF f.nodes > 0 THEN n.at := f.nodes - 1; n.kind := KindOf(n.file, n.at) END
+END Root;
+
+(** The kind of a node, such as Procedure. None for no node. A later 1.x may add kinds: a CASE over them needs an ELSE. *)
+PROCEDURE Kind*(n: Node): INTEGER;
+RETURN n.kind
+END Kind;
+
+(** The first child, or no node and FALSE. A leaf has none. *)
+PROCEDURE First*(n: Node; VAR child: Node): BOOLEAN;
+VAR to: INTEGER;
+BEGIN to := Nothing; child := n; IF n.kind # None THEN to := FirstChildOf(child.file, n.at) END
+RETURN Go(child, to)
+END First;
+
+(** Go on to the next child of the same parent. Behind the last one n is no node and the result FALSE. *)
+PROCEDURE Next*(VAR n: Node): BOOLEAN;
+VAR to: INTEGER;
+BEGIN to := Nothing; IF n.kind # None THEN to := NextOf(n.file, n.at) END
+RETURN Go(n, to)
+END Next;
+
+(** The node that n is in. FALSE for the module. n and parent may be the same variable. *)
+PROCEDURE Parent*(n: Node; VAR parent: Node): BOOLEAN;
+VAR to: INTEGER;
+BEGIN to := Nothing; parent := n; IF n.kind # None THEN to := ParentOf(parent.file, n.at) END
+RETURN Go(parent, to)
+END Parent;
+
+(** Is it a node with a mistake in itself, not in one below it? *)
+PROCEDURE IsBroken*(n: Node): BOOLEAN;
+RETURN (n.kind # None) & (n.file.tables[n.file.nodesAt + NodeSize * n.at] >= Broken)
+END IsBroken;
+
+(* The kind of the token in front of a node, End if there is nothing. *)
+PROCEDURE SignBefore(f: File; node: INTEGER): INTEGER;
+VAR i, kind: INTEGER;
+BEGIN kind := T.End; i := Before(f, FirstTokenOf(f, node)); IF i >= 0 THEN kind := TokenKind(f, i) END
+RETURN kind
+END SignBefore;
+
+PROCEDURE RoleOf(f: File; node: INTEGER): INTEGER;
+VAR up, kind, role, before: INTEGER; first: BOOLEAN;
+BEGIN
+  role := Whole; up := ParentOf(f, node); kind := KindOf(f, node);
+  IF (up # Nothing) & (kind # Error) & (kind # Hint) THEN
+    before := SignBefore(f, node); first := FirstChildOf(f, up) = node;
+    IF kind = Statements THEN role := Body
+    ELSIF kind = Definition THEN role := Naming
+    ELSE
+      CASE KindOf(f, up) OF
+        Module: IF kind = Path THEN IF before = T.EndWord THEN role := Closing ELSE role := Naming END END
+      | Procedure: IF before = T.EndWord THEN role := Closing ELSIF before = T.Return THEN role := Value END
+      | Constant, HintField: IF first THEN role := Naming ELSE role := Value END
+      | TypeDeclaration, VariableList, FieldList, ParameterList, PointerType: role := TypeOf
+      | Foreign: IF kind = String THEN IF first THEN role := Convention ELSE role := LinkName END END
+      | Signature: IF before = T.Colon THEN role := Result END
+      | Import: IF kind = Name THEN role := Naming END
+      | ArrayType: IF before = T.Of THEN role := Element ELSE role := Length END
+      | OpenArray: role := Element
+      | RecordType: IF kind # FieldList THEN role := Base END
+      | Assignment: IF first THEN role := Target ELSE role := Value END
+      | Branch, Repeat, Case: IF (kind # Arm) & (kind # Else) THEN role := Condition END
+      | Arm: role := Label
+      | For:
+        IF first THEN role := Target ELSIF before = T.To THEN role := To ELSIF before = T.By THEN role := By ELSE role := From END
+      | Relation, TypeTest, Range: IF first THEN role := Left ELSE role := Right END
+      ELSE role := Whole
+      END
+    END
+  END
+RETURN role
+END RoleOf;
+
+(** What a node is for its parent: a role such as TypeOf. A later 1.x may add roles too. *)
+PROCEDURE Role*(n: Node): INTEGER;
+VAR role: INTEGER;
+BEGIN role := Whole; IF n.kind # None THEN role := RoleOf(n.file, n.at) END
+RETURN role
+END Role;
+
+(** The first child with a role. Child(n, TypeOf, type) finds the type of a list of variables, whatever it is. FALSE if there is none. *)
+PROCEDURE Child*(n: Node; role: INTEGER; VAR child: Node): BOOLEAN;
+VAR more: BOOLEAN;
+BEGIN
+  more := First(n, child); WHILE more & (Role(child) # role) DO more := Next(child) END
+RETURN more
+END Child;
+
+PROCEDURE OperatorOf(f: File; node: INTEGER): INTEGER;
+VAR up, kind, result: INTEGER;
+BEGIN
+  result := T.End; up := ParentOf(f, node);
+  IF KindOf(f, node) = Sign THEN result := TokenKind(f, FirstTokenOf(f, node))
+  ELSIF up # Nothing THEN
+    kind := KindOf(f, up); IF ((kind = Sum) OR (kind = Product) OR (kind = Relation)) & (FirstChildOf(f, up) # node) THEN result := SignBefore(f, node) END
+  END
+RETURN result
+END OperatorOf;
+
+(** The sign or word between a member of a Sum, a Product or a Relation and the one before it, and that
+   of a Sign: a kind of Source.Tokens such as Plus, Or or LessEqual. Otherwise its End. *)
+PROCEDURE Operator*(n: Node): INTEGER;
+VAR result: INTEGER;
+BEGIN result := T.End; IF n.kind # None THEN result := OperatorOf(n.file, n.at) END
+RETURN result
+END Operator;
+
+END Source.

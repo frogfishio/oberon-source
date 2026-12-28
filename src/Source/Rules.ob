@@ -1,0 +1,816 @@
+MODULE Source;
+(* The grammar of DEFINITION.md, Appendix A. Each rule is a procedure that is
+   called once for each of its steps. A step takes tokens, opens a rule for what
+   stands inside, or closes its own rule. It is called again when that one ends. *)
+IMPORT T := Source.Tokens;
+
+CONST
+  ModuleRule = 1; PathRule = 2; ImportsRule = 3; ImportRule = 4; SectionRule = 5; ConstantRule = 6; TypeRule = 7;
+  ListRule = 8; ProcedureRule = 9; ForeignRule = 10; SignatureRule = 11; TypeOfRule = 12; ArrayRule = 13; OpenArrayRule = 14;
+  RecordRule = 15; PointerRule = 16; ProcedureTypeRule = 17; QualifiedRule = 18; StatementsRule = 19; ActionRule = 20;
+  DeferRule = 21; ChoiceRule = 22; BranchRule = 23; ElseRule = 24; CaseRule = 25; ArmRule = 26; RepeatRule = 27; ForRule = 28;
+  LabelRule = 29; ExpressionRule = 30; SumRule = 31; SignRule = 32; ProductRule = 33; FactorRule = 34; NotRule = 35; GroupRule = 36;
+  SetRule = 37; ElementRule = 38; IndexRule = 39; ArgumentsRule = 40; HintRule = 41; HintFieldRule = 42; HintDataRule = 43;
+  HintListRule = 44; HintRecordRule = 45; ReturnRule = 46;
+
+(* ---- Names ---- *)
+
+PROCEDURE Remember(VAR p: Parser);
+BEGIN p.now.nameAt := p.token.start; p.now.nameSize := p.token.count
+END Remember;
+
+PROCEDURE SameBytes(text: BYTES; a, b, count: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < count) & (text[a + i] = text[b + i]) DO INC(i) END
+RETURN i = count
+END SameBytes;
+
+(* A name that is declared, with its export mark. *)
+PROCEDURE Define(VAR p: Parser; text: BYTES; marked: BOOLEAN);
+VAR start: INTEGER;
+BEGIN
+  start := p.index; Advance(p, text);
+  IF marked & (p.token.kind = T.Times) THEN
+    IF p.level > 0 THEN Report(p, ExportInside, 0) END;
+    Advance(p, text)
+  END;
+  AddNode(p, Definition, start, p.last, Nothing, FALSE)
+END Define;
+
+PROCEDURE PathStep(VAR p: Parser; text: BYTES);
+VAR none: BYTES;
+BEGIN
+  IF p.token.kind = T.Name THEN
+    p.path := Take(p.path) + PartOf(text, p.token.start, p.token.count); Advance(p, text);
+    IF (p.token.kind = T.Period) & ((p.now.state # 1) OR (LEN(p.path) < LEN(p.name)) & (Peek(p) = T.Name)) THEN
+      p.path := Take(p.path) + BYTES("."::bytes); Advance(p, text)
+    ELSE Close(p) END
+  ELSIF p.now.state = 1 THEN Fail(p, text, WrongClosing, p.moduleAt)
+  ELSIF p.now.state = 2 THEN Fail(p, text, ExpectedHintName, 0)
+  ELSE p.path := none; Fail(p, text, ExpectedModuleName, 0) END
+END PathStep;
+
+(* state: 0 for a path that ends before a point, 1 for the one behind END, 2 in a hint. *)
+PROCEDURE OpenPath(VAR p: Parser; state: INTEGER);
+VAR empty: BYTES;
+BEGIN
+  Open(p, PathRule, Path); p.now.state := state;
+  p.path := empty; p.pathAt := p.token.start; p.pathSize := p.token.count; p.pathToken := p.index
+END OpenPath;
+
+PROCEDURE ReadQualified(VAR p: Parser; text: BYTES): BOOLEAN;
+VAR start, before, first: INTEGER; fine: BOOLEAN;
+BEGIN
+  start := p.index; before := p.now.first; first := p.nodes; fine := TRUE; Leaf(p, text, Name);
+  IF p.token.kind = T.Period THEN
+    Advance(p, text); fine := p.token.kind = T.Name; IF fine THEN Leaf(p, text, Name) END;
+    p.now.first := before; AddNode(p, Qualified, start, p.last, first, ~fine);        (* The names are in it, not beside it. *)
+    IF ~fine THEN Fail(p, text, ExpectedName, 0) END
+  END
+RETURN fine
+END ReadQualified;
+
+PROCEDURE QualifiedStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.token.kind # T.Name THEN Fail(p, text, ExpectedType, 0)
+  ELSIF ReadQualified(p, text) THEN Close(p) END
+END QualifiedStep;
+
+(* A quoted literal with its tag. *)
+PROCEDURE ReadString(VAR p: Parser; text: BYTES);
+VAR start: INTEGER; empty: BOOLEAN;
+BEGIN
+  start := p.index; Advance(p, text);
+  IF p.token.kind = T.Tag THEN
+    IF ~p.literal THEN Report(p, LooseTag, 0) END;
+    empty := p.token.count = 2; Advance(p, text);
+    IF empty THEN Report(p, EmptyTag, 0); IF p.token.kind = T.Name THEN Advance(p, text) END END
+  END;
+  AddNode(p, String, start, p.last, Nothing, FALSE)
+END ReadString;
+
+(* Statements that end with a word. state 1: a RETURN has no place among them. *)
+PROCEDURE OpenBody(VAR p: Parser; ending: INTEGER);
+BEGIN Open(p, StatementsRule, Statements); p.now.ending := ending; p.now.state := 1
+END OpenBody;
+
+(* ---- Modules and declarations ---- *)
+
+(* Sections come in the order CONST, TYPE, VAR, each at most once. state is that of the last one. *)
+PROCEDURE OpenSection(VAR p: Parser);
+VAR order, kind, resume: INTEGER;
+BEGIN
+  IF p.token.kind = T.Const THEN order := 1; kind := Constants ELSIF p.token.kind = T.Type THEN order := 2; kind := Types   (* LIMITS.md#small-steps *)
+  ELSE order := 3; kind := Variables END;   (* LIMITS.md#small-steps *)
+  IF p.now.state >= order THEN Report(p, Expected, p.now.ending) ELSE p.now.state := order END;
+  resume := order; Open(p, SectionRule, kind); p.now.state := resume; p.now.resume := T.Semicolon
+END OpenSection;
+
+PROCEDURE SectionStep(VAR p: Parser; text: BYTES);
+VAR hinted: BOOLEAN;
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1
+  ELSIF p.now.step = 2 THEN IF Need(p, text, T.Semicolon) THEN p.now.step := 1 END
+  ELSE
+    hinted := (p.token.kind = T.Hint) & (p.now.kind = Types) & (BehindHints(p) = T.Name);
+    IF hinted OR (p.token.kind = T.Name) THEN
+      IF hinted & (p.level > 0) THEN Report(p, Expected, T.EndWord) END;
+      p.now.step := 2;
+      IF p.now.kind = Constants THEN Open(p, ConstantRule, Constant)
+      ELSIF p.now.kind = Types THEN Open(p, TypeRule, TypeDeclaration)
+      ELSE Open(p, ListRule, VariableList) END
+    ELSE Close(p) END
+  END
+END SectionStep;
+
+PROCEDURE ConstantStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Define(p, text, TRUE); IF Need(p, text, T.Equal) THEN p.now.step := 1; Open(p, ExpressionRule, None) END
+  ELSE Close(p) END
+END ConstantStep;
+
+PROCEDURE TypeStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.token.kind = T.Hint THEN Open(p, HintRule, Hint)
+  ELSIF p.now.step = 0 THEN
+    IF p.token.kind # T.Name THEN Fail(p, text, ExpectedName, 0)
+    ELSE Define(p, text, TRUE); IF Need(p, text, T.Equal) THEN p.now.step := 1; Open(p, TypeOfRule, None) END END
+  ELSE Close(p) END
+END TypeStep;
+
+(* Variables, fields and parameters. state is 1 for parameters. *)
+PROCEDURE ListStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSE
+    IF (p.now.state = 1) & (p.token.kind = T.Var) & (p.last # Nothing) & (p.index = p.now.start) THEN Advance(p, text) END;
+    IF p.token.kind # T.Name THEN
+      IF p.now.state = 1 THEN Fail(p, text, ExpectedParameter, 0) ELSIF p.now.kind = FieldList THEN Fail(p, text, ExpectedField, 0) ELSE Fail(p, text, ExpectedName, 0) END
+    ELSE
+      Define(p, text, p.now.state = 0);
+      IF p.token.kind = T.Comma THEN Advance(p, text)
+      ELSIF Need(p, text, T.Colon) THEN
+        p.now.step := 1; IF p.now.state = 1 THEN Open(p, OpenArrayRule, None) ELSE Open(p, TypeOfRule, None) END
+      END
+    END
+  END
+END ListStep;
+
+PROCEDURE ModuleStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  CASE p.now.step OF
+    0:
+    IF kind = T.Hint THEN Open(p, HintRule, Hint)
+    ELSE
+      p.now.resume := T.Module; IF Need(p, text, T.Module) THEN END;
+      p.now.resume := T.Semicolon; p.now.step := 1; OpenPath(p, 0)
+    END
+  | 1:
+    p.name := p.path; p.moduleAt := p.pathAt; p.now.nameAt := p.pathAt; p.now.nameSize := p.pathSize;
+    IF Need(p, text, T.Semicolon) THEN END; p.now.step := 2;
+    IF p.token.kind = T.Import THEN Open(p, ImportsRule, Imports) END
+  | 2:
+    p.ownerAt := p.now.nameAt; p.ownerSize := p.now.nameSize;
+    IF (kind = T.Const) OR (kind = T.Type) OR (kind = T.Var) THEN OpenSection(p)
+    ELSIF (kind = T.Procedure) OR (kind = T.Hint) THEN p.now.state := 4; p.now.step := 3; Open(p, ProcedureRule, Procedure)
+    ELSIF kind = T.Extern THEN p.now.state := 4; p.now.step := 3; Open(p, ForeignRule, Foreign)
+    ELSIF kind = T.Begin THEN Advance(p, text); p.now.state := 4; p.now.step := 4; OpenBody(p, T.EndWord)
+    ELSIF kind = T.EndWord THEN Advance(p, text); p.now.step := 5; OpenPath(p, 1)
+    ELSIF kind = T.End THEN Report(p, Expected, T.EndWord); Close(p)
+    ELSIF kind = T.Semicolon THEN Report(p, Expected, T.EndWord); SkipOne(p, text)
+    ELSE
+      Report(p, Expected, T.EndWord); SkipTo(p, text, T.Semicolon);
+      (* Statements without BEGIN, or behind an END too many. *)
+      IF (p.token.kind = T.If) OR (p.token.kind = T.While) OR (p.token.kind = T.For) OR (p.token.kind = T.Repeat) OR
+        (p.token.kind = T.Case) OR (p.token.kind = T.Defer)
+      THEN p.now.step := 4; OpenBody(p, T.EndWord)
+      ELSIF (p.token.kind # T.Semicolon) & (p.token.kind # T.EndWord) & (p.token.kind # T.Begin) & (p.token.kind # T.Procedure) &
+        (p.token.kind # T.Const) & (p.token.kind # T.Type) & (p.token.kind # T.Var) & (p.token.kind # T.Extern) & (p.token.kind # T.Hint) &
+        (p.token.kind # T.End)
+      THEN SkipOne(p, text) END
+    END
+  | 3: IF Need(p, text, T.Semicolon) THEN END; p.now.step := 2
+  | 4:
+    p.now.step := 2;
+    IF p.closing THEN p.closing := FALSE; p.now.step := 5; OpenPath(p, 1)
+    ELSIF kind # T.EndWord THEN
+      Report(p, Expected, T.EndWord);
+      IF (kind = T.Else) OR (kind = T.Elsif) OR (kind = T.Until) OR (kind = T.Bar) THEN
+        SkipOne(p, text); p.now.step := 4; OpenBody(p, T.EndWord)
+      END
+    END
+  | 5:
+    IF (LEN(p.name) > 0) & (p.path # p.name) THEN
+      IF p.silent < p.pathToken THEN Note(p, WrongClosing, p.pathAt, p.pathAt + p.pathSize, p.now.nameAt, p.pathToken) END; p.now.broken := TRUE
+    END;
+    p.now.step := 6;
+    IF (kind = T.Semicolon) & (Peek(p) # T.End) THEN
+      (* Not the end of the module, but of a procedure that ended too early. *)
+      Report(p, Expected, T.Period); SkipOne(p, text); p.now.step := 2
+    ELSE p.now.resume := T.Period; IF Need(p, text, T.Period) THEN END END
+  | 6:
+    IF kind # T.End THEN
+      Report(p, ExpectedEnd, 0); kind := p.index;
+      WHILE p.token.kind # T.End DO Advance(p, text) END;
+      AddNode(p, Error, kind, p.last, Nothing, FALSE)
+    END;
+    Close(p)
+  END
+END ModuleStep;
+
+PROCEDURE ImportsStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; p.now.resume := T.Semicolon; Open(p, ImportRule, Import)
+  ELSIF p.token.kind = T.Comma THEN Advance(p, text); Open(p, ImportRule, Import)
+  ELSE IF Need(p, text, T.Semicolon) THEN END; Close(p) END
+END ImportsStep;
+
+PROCEDURE ImportStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSE
+    p.now.step := 1;
+    IF (p.token.kind = T.Name) & (Peek(p) = T.Becomes) THEN Leaf(p, text, Name); Advance(p, text) END;
+    OpenPath(p, 0)
+  END
+END ImportStep;
+
+(* state counts sections as in a module. nameSize is 0 as long as there is no name. ending is Return in a function. *)
+PROCEDURE ProcedureStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  CASE p.now.step OF
+    0:
+    p.now.resume := T.Semicolon;
+    IF kind = T.Hint THEN
+      IF p.level > 0 THEN Report(p, Expected, T.EndWord) END;
+      Open(p, HintRule, Hint)
+    ELSIF kind # T.Procedure THEN
+      (* Hints in front of something that takes none. *)
+      Report(p, ExpectedHinted, 0); p.now.kind := None; p.now.step := 9
+    ELSE
+      Advance(p, text); p.now.step := 1; p.isFunction := FALSE;
+      IF p.token.kind = T.Name THEN Remember(p); Define(p, text, TRUE) ELSE Report(p, ExpectedName, 0) END;
+      IF p.token.kind = T.LeftParenthesis THEN Open(p, SignatureRule, Signature) END
+    END
+  | 1:
+    IF p.isFunction OR (kind = T.Colon) THEN p.now.ending := T.Return END;
+    IF Need(p, text, T.Semicolon) THEN END; p.now.step := 2; INC(p.level)
+  | 2:
+    p.ownerAt := p.now.nameAt; p.ownerSize := p.now.nameSize;
+    IF (kind = T.Const) OR (kind = T.Type) OR (kind = T.Var) THEN OpenSection(p)
+    ELSIF (kind = T.Procedure) OR (kind = T.Hint) THEN p.now.state := 4; p.now.step := 3; Open(p, ProcedureRule, Procedure)
+    ELSIF kind = T.Extern THEN Report(p, ForeignInside, 0); p.now.state := 4; p.now.step := 3; Open(p, ForeignRule, Foreign)
+    ELSIF kind = T.Begin THEN
+      Advance(p, text); p.now.step := 4; kind := p.now.ending; Open(p, StatementsRule, Statements); p.now.ending := kind
+    ELSE p.now.step := 4 END
+  | 3: IF Need(p, text, T.Semicolon) THEN END; p.now.step := 2
+  | 4:
+    IF p.closing THEN p.closing := FALSE; p.now.step := 6
+    ELSIF kind = T.Return THEN
+      IF p.now.ending = T.Return THEN Advance(p, text); p.now.step := 5; Open(p, ExpressionRule, None)
+      ELSE Report(p, Expected, T.EndWord); Open(p, ReturnRule, Error) END
+    ELSIF kind = T.EndWord THEN
+      IF p.now.ending = T.Return THEN Report(p, Expected, T.Return) END;
+      Advance(p, text); p.now.step := 6
+    ELSE
+      Report(p, Expected, p.now.ending);
+      IF (kind = T.Else) OR (kind = T.Elsif) OR (kind = T.Until) OR (kind = T.Bar) OR (kind = T.Semicolon) THEN
+        SkipOne(p, text); kind := p.now.ending; Open(p, StatementsRule, Statements); p.now.ending := kind
+      ELSIF (kind = T.End) OR (kind = T.Procedure) OR (kind = T.Const) OR (kind = T.Type) OR (kind = T.Var) OR (kind = T.Extern) OR
+        (kind = T.Hint) OR (kind = T.Module) OR (kind = T.Import) OR (kind = T.Begin)
+      THEN p.now.step := 8
+      ELSE kind := p.now.ending; Open(p, StatementsRule, Statements); p.now.ending := kind END
+    END
+  | 5:   (* Behind the result. *)
+    IF kind = T.EndWord THEN Advance(p, text); p.now.step := 6
+    ELSE
+      Report(p, Expected, T.EndWord); p.now.ending := T.EndWord;
+      IF kind = T.Semicolon THEN SkipOne(p, text) ELSE SkipTo(p, text, T.EndWord) END;
+      p.now.step := 7
+    END
+  | 6:
+    DEC(p.level);
+    IF kind = T.Name THEN
+      IF (p.now.nameSize > 0) & ((p.now.nameSize # p.token.count) OR ~SameBytes(text, p.now.nameAt, p.token.start, p.token.count)) THEN
+        IF p.silent # p.index THEN Note(p, WrongClosing, p.token.start, p.token.start + p.token.count, p.now.nameAt, p.index) END; p.now.broken := TRUE
+      END;
+      Leaf(p, text, Name)
+    ELSE Report(p, WrongClosing, p.now.nameAt) END;
+    Close(p)
+  | 7:   (* More statements behind the result. *)
+    p.now.step := 4;
+    IF (kind # T.EndWord) & (kind # T.End) THEN Open(p, StatementsRule, Statements) END
+  | 8: DEC(p.level); Close(p)      (* Without an end. *)
+  | 9: Close(p)
+  END
+END ProcedureStep;
+
+PROCEDURE ReadForeignString(VAR p: Parser; text: BYTES): BOOLEAN;
+VAR fine: BOOLEAN;
+BEGIN
+  fine := (p.token.kind = T.String) OR (p.token.kind = T.Block);
+  IF fine THEN
+    Leaf(p, text, String); IF p.token.kind = T.Tag THEN Report(p, TaggedForeign, 0); SkipOne(p, text) END
+  ELSE Fail(p, text, ExpectedString, 0) END
+RETURN fine
+END ReadForeignString;
+
+PROCEDURE ForeignStep(VAR p: Parser; text: BYTES);
+VAR go: BOOLEAN;
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); go := p.token.kind = T.Procedure;
+    IF go THEN Report(p, ExpectedString, 0) ELSE go := ReadForeignString(p, text) END;
+    IF go & Need(p, text, T.Procedure) THEN
+      IF p.token.kind # T.Name THEN Fail(p, text, ExpectedName, 0)
+      ELSE
+        Define(p, text, TRUE); p.now.step := 1;
+        IF p.token.kind = T.LeftParenthesis THEN Open(p, SignatureRule, Signature) END
+      END
+    END
+  ELSIF p.token.kind = T.LeftBracket THEN
+    Advance(p, text); IF ReadForeignString(p, text) & Need(p, text, T.RightBracket) THEN Close(p) END
+  ELSE Close(p) END
+END ForeignStep;
+
+(* state is 1 behind the parameters. *)
+PROCEDURE SignatureStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  CASE p.now.step OF
+    0:
+    Advance(p, text); p.now.resume := T.RightParenthesis; p.now.step := 1;
+    IF p.token.kind # T.RightParenthesis THEN Open(p, ListRule, ParameterList); p.now.state := 1 END
+  | 1:
+    IF kind = T.Semicolon THEN Advance(p, text); Open(p, ListRule, ParameterList); p.now.state := 1
+    ELSIF (kind = T.Var) & (p.silent = p.index) THEN Open(p, ListRule, ParameterList); p.now.state := 1
+    ELSE
+      IF Need(p, text, T.RightParenthesis) THEN END;
+      p.now.resume := T.End; p.now.step := 2;
+      IF p.token.kind = T.Colon THEN p.isFunction := TRUE; Advance(p, text); Open(p, QualifiedRule, None) END
+    END
+  | 2:
+    Close(p)
+  END
+END SignatureStep;
+
+(* ---- Types ---- *)
+
+PROCEDURE TypeOfStep(VAR p: Parser);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSE
+    p.now.step := 1;
+    CASE p.token.kind OF
+      T.Array: Open(p, ArrayRule, ArrayType)
+    | T.Record: Open(p, RecordRule, RecordType)
+    | T.Pointer: Open(p, PointerRule, PointerType)
+    | T.Procedure: Open(p, ProcedureTypeRule, ProcedureType)
+    ELSE Open(p, QualifiedRule, None)
+    END
+  END
+END TypeOfStep;
+
+PROCEDURE ArrayStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 2 THEN Close(p)
+  ELSIF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1;
+    IF p.token.kind = T.Of THEN Report(p, OpenArrayHere, 0) ELSE Open(p, ExpressionRule, None) END
+  ELSIF p.token.kind = T.Comma THEN Advance(p, text); Open(p, ExpressionRule, None)
+  ELSIF Need(p, text, T.Of) THEN p.now.step := 2; Open(p, TypeOfRule, None) END
+END ArrayStep;
+
+(* The type of a parameter: a name behind any number of ARRAY OF. *)
+PROCEDURE OpenArrayStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSIF p.token.kind = T.Array THEN
+    p.now.kind := OpenArray; Advance(p, text); IF Need(p, text, T.Of) THEN p.now.step := 1; Open(p, OpenArrayRule, None) END
+  ELSE p.now.step := 1; Open(p, QualifiedRule, None) END
+END OpenArrayStep;
+
+PROCEDURE RecordStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  CASE p.now.step OF
+    0:
+    Advance(p, text); p.now.step := 2; p.now.resume := T.RightParenthesis;
+    IF p.token.kind = T.LeftParenthesis THEN Advance(p, text); p.now.step := 1; Open(p, QualifiedRule, None) END
+  | 1: IF Need(p, text, T.RightParenthesis) THEN END; p.now.step := 2
+  | 2:
+    p.now.resume := T.Semicolon;
+    IF kind = T.Name THEN p.now.step := 3; Open(p, ListRule, FieldList)
+    ELSIF kind = T.EndWord THEN Advance(p, text); Close(p)
+    ELSE
+      Report(p, ExpectedField, 0); SkipTo(p, text, T.Semicolon);
+      IF p.token.kind = T.Semicolon THEN Advance(p, text) ELSE p.now.step := 4 END
+    END
+  | 3:
+    p.now.step := 2;
+    IF kind = T.Semicolon THEN Advance(p, text); IF p.token.kind = T.EndWord THEN Report(p, ExpectedField, 1) END
+    ELSIF kind = T.EndWord THEN Advance(p, text); Close(p)
+    ELSE Report(p, Expected, T.EndWord); IF kind # T.Name THEN SkipTo(p, text, T.Semicolon); p.now.step := 4 END END
+  | 4:
+    IF kind = T.EndWord THEN Advance(p, text); Close(p)
+    ELSIF kind = T.Semicolon THEN Advance(p, text); p.now.step := 2
+    ELSE Report(p, Expected, T.EndWord); Close(p) END
+  END
+END RecordStep;
+
+PROCEDURE PointerStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); IF Need(p, text, T.To) THEN p.now.step := 1; Open(p, TypeOfRule, None) END
+  ELSE Close(p) END
+END PointerStep;
+
+PROCEDURE ProcedureTypeStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; IF p.token.kind = T.LeftParenthesis THEN Open(p, SignatureRule, Signature) END
+  ELSE Close(p) END
+END ProcedureTypeStep;
+
+(* ---- Statements ---- *)
+
+(* An UNTIL that ends no REPEAT. *)
+PROCEDURE IsStray(VAR p: Parser): BOOLEAN;
+RETURN (p.token.kind = T.Until) & (p.repeats = 0)
+END IsStray;
+
+PROCEDURE StatementsStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind; p.now.resume := T.Semicolon;
+  IF p.now.step = 0 THEN
+    p.now.step := 1;
+    CASE kind OF
+      T.Name: Open(p, ActionRule, None)
+    | T.If: Open(p, ChoiceRule, If)
+    | T.While: Open(p, ChoiceRule, While)
+    | T.Case: Open(p, CaseRule, Case)
+    | T.Repeat: Open(p, RepeatRule, Repeat)
+    | T.For: Open(p, ForRule, For)
+    | T.Defer: Open(p, DeferRule, Defer)
+    | T.Semicolon:
+    | T.EndWord, T.Else, T.Elsif, T.Until, T.Bar: Close(p)
+    | T.Return: IF p.now.state = 0 THEN Close(p) ELSE Report(p, Expected, p.now.ending); Open(p, ReturnRule, Error) END
+    | T.End, T.Procedure, T.Const, T.Type, T.Var, T.Extern, T.Hint, T.Module, T.Import: Report(p, ExpectedStatement, 0); Close(p)
+    ELSE
+      Report(p, ExpectedStatement, 0); IF kind = T.Begin THEN SkipOne(p, text) END; SkipTo(p, text, T.Semicolon)
+    END
+  ELSIF kind = T.Semicolon THEN Advance(p, text); p.now.step := 0
+  ELSIF (kind = T.Return) & (p.now.state = 1) THEN p.now.step := 0
+  ELSIF (kind = T.Name) & (p.token.count = p.ownerSize) & SameBytes(text, p.token.start, p.ownerAt, p.ownerSize) & (p.last # Nothing) THEN
+    Report(p, Expected, p.now.ending); p.closing := TRUE; Close(p)
+  ELSE
+    CASE kind OF
+      T.EndWord, T.Else, T.Elsif, T.Until, T.Bar, T.Return, T.End, T.Procedure, T.Const, T.Type, T.Var, T.Extern, T.Hint, T.Module, T.Import:
+      Close(p)
+    | T.If, T.While, T.Case, T.Repeat, T.For, T.Defer, T.Name: Report(p, Expected, p.now.ending); p.now.step := 0
+    ELSE Report(p, Expected, p.now.ending); IF kind = T.Begin THEN SkipOne(p, text) END; SkipTo(p, text, T.Semicolon)
+    END
+  END
+END StatementsStep;
+
+PROCEDURE ActionStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN p.now.step := 1; Open(p, FactorRule, None); p.now.state := 1
+  ELSIF p.now.step = 2 THEN Close(p)
+  ELSIF (p.token.kind = T.Becomes) & (p.finalAt # p.taken) THEN
+    p.now.kind := Assignment; Advance(p, text); p.now.step := 2; Open(p, ExpressionRule, None)
+  ELSE
+    p.now.kind := Call;
+    IF ~IsStop(p.token.kind) & (p.callAt # p.taken) THEN Report(p, ExpectedBecomes, 0) END;
+    Close(p)
+  END
+END ActionStep;
+
+PROCEDURE DeferStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text);
+    IF p.token.kind = T.Name THEN p.now.step := 1; Open(p, DeferRule, Call); p.now.step := 2
+    ELSE Fail(p, text, ExpectedStatement, 0) END
+  ELSIF p.now.step = 2 THEN p.now.step := 3; Open(p, FactorRule, None); p.now.state := 1
+  ELSIF p.now.step = 3 THEN Close(p)
+  ELSIF p.token.kind = T.Becomes THEN Fail(p, text, ExpectedCall, 0)
+  ELSE Close(p) END
+END DeferStep;
+
+(* IF and WHILE *)
+PROCEDURE ChoiceStep(VAR p: Parser; text: BYTES);
+VAR word: INTEGER;
+BEGIN
+  p.now.resume := T.EndWord; word := T.Then; IF p.now.kind = While THEN word := T.Do END;
+  IF (p.now.step = 0) OR (p.token.kind = T.Elsif) & (p.now.step = 1) THEN p.now.step := 1; Open(p, BranchRule, Branch); p.now.state := word
+  ELSIF (p.token.kind = T.Else) & (p.now.step = 1) & (p.now.kind = If) THEN p.now.step := 2; Open(p, ElseRule, Else)
+  ELSIF p.token.kind = T.EndWord THEN Advance(p, text); Close(p)
+  ELSE
+    Report(p, Expected, T.EndWord);
+    IF p.token.kind = T.Elsif THEN Open(p, BranchRule, Error); p.now.state := T.Then
+    ELSIF (p.token.kind = T.Else) OR IsStray(p) THEN Open(p, ElseRule, Error) ELSE Close(p) END
+  END
+END ChoiceStep;
+
+PROCEDURE BranchStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; p.now.resume := p.now.state; Open(p, ExpressionRule, None)
+  ELSIF p.now.step = 1 THEN IF Need(p, text, p.now.state) THEN END; p.now.step := 2; OpenBody(p, T.EndWord)
+  ELSE Close(p) END
+END BranchStep;
+
+PROCEDURE ElseStep(VAR p: Parser; text: BYTES);
+BEGIN IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; OpenBody(p, T.EndWord) ELSE Close(p) END
+END ElseStep;
+
+PROCEDURE CaseStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; p.now.resume := T.Of; Open(p, ExpressionRule, None)
+  ELSIF p.now.step = 1 THEN IF Need(p, text, T.Of) THEN END; p.now.step := 2; p.now.resume := T.EndWord
+  ELSIF p.now.step = 2 THEN
+    p.now.step := 3; IF (kind # T.Bar) & (kind # T.Else) & (kind # T.EndWord) THEN Open(p, ArmRule, Arm) END
+  ELSIF (kind = T.Bar) & (p.now.step = 3) THEN Advance(p, text); p.now.step := 2
+  ELSIF (kind = T.Else) & (p.now.step = 3) THEN p.now.step := 4; Open(p, ElseRule, Else)
+  ELSIF kind = T.EndWord THEN Advance(p, text); Close(p)
+  ELSE
+    Report(p, Expected, T.EndWord);
+    IF (kind = T.Else) OR (kind = T.Elsif) OR (kind = T.Bar) OR IsStray(p) THEN Open(p, ElseRule, Error) ELSE Close(p) END
+  END
+END CaseStep;
+
+PROCEDURE ArmStep(VAR p: Parser; text: BYTES);
+BEGIN
+  p.now.resume := T.Colon;
+  IF p.now.step = 0 THEN p.now.step := 1; Open(p, LabelRule, None)
+  ELSIF p.now.step = 2 THEN Close(p)
+  ELSIF p.token.kind = T.Comma THEN Advance(p, text); Open(p, LabelRule, None)
+  ELSE
+    p.now.step := 2;
+    IF p.token.kind # T.Colon THEN Report(p, ExpectedAfterLabel, 0); SkipTo(p, text, T.Colon) END;
+    IF p.token.kind = T.Colon THEN Advance(p, text) END;
+    OpenBody(p, T.EndWord)
+  END
+END ArmStep;
+
+PROCEDURE ReadLabel(VAR p: Parser; text: BYTES): BOOLEAN;
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF kind = T.Integer THEN Leaf(p, text, Integer)
+  ELSIF kind = T.Character THEN Leaf(p, text, Character)
+  ELSIF (kind = T.String) OR (kind = T.Block) THEN ReadString(p, text)
+  ELSIF kind = T.Name THEN IF ~ReadQualified(p, text) THEN kind := T.End END
+  ELSE Fail(p, text, ExpectedLabel, 0); kind := T.End END
+RETURN kind # T.End
+END ReadLabel;
+
+PROCEDURE LabelStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF ReadLabel(p, text) THEN
+    IF p.token.kind # T.UpTo THEN Close(p)
+    ELSE p.now.kind := Range; Advance(p, text); IF ReadLabel(p, text) THEN Close(p) END END
+  END
+END LabelStep;
+
+PROCEDURE RepeatStep(VAR p: Parser; text: BYTES);
+BEGIN
+  p.now.resume := T.Until;
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; INC(p.repeats); OpenBody(p, T.Until)
+  ELSIF p.now.step = 1 THEN
+    DEC(p.repeats);
+    IF p.token.kind = T.Until THEN Advance(p, text); p.now.step := 2; p.now.resume := T.End; Open(p, ExpressionRule, None)
+    ELSE
+      Report(p, Expected, T.Until);
+      IF (p.token.kind = T.Else) OR (p.token.kind = T.Elsif) OR (p.token.kind = T.Bar) THEN INC(p.repeats); Open(p, ElseRule, Error)
+      ELSE IF p.token.kind = T.EndWord THEN Advance(p, text) END; Close(p) END
+    END
+  ELSE Close(p) END
+END RepeatStep;
+
+PROCEDURE ForStep(VAR p: Parser; text: BYTES);
+BEGIN
+  CASE p.now.step OF
+    0:
+    Advance(p, text); p.now.resume := T.To; p.now.step := 1;
+    IF p.token.kind # T.Name THEN Report(p, ExpectedVariable, 0); SkipTo(p, text, T.Becomes)
+    ELSE
+      Leaf(p, text, Name);
+      IF p.token.kind # T.Becomes THEN Report(p, ExpectedBecomes, 1); SkipTo(p, text, T.Becomes) END
+    END;
+    IF p.token.kind = T.Becomes THEN Advance(p, text); Open(p, ExpressionRule, None) END
+  | 1: IF Need(p, text, T.To) THEN END; p.now.step := 2; p.now.resume := T.Do; Open(p, ExpressionRule, None)
+  | 2: p.now.step := 3; IF p.token.kind = T.By THEN Advance(p, text); Open(p, ExpressionRule, None) END
+  | 3: IF Need(p, text, T.Do) THEN END; p.now.step := 4; OpenBody(p, T.EndWord)
+  | 4:
+    p.now.resume := T.EndWord;
+    IF p.token.kind = T.EndWord THEN Advance(p, text); Close(p)
+    ELSE
+      Report(p, Expected, T.EndWord);
+      IF (p.token.kind = T.Else) OR (p.token.kind = T.Elsif) OR (p.token.kind = T.Bar) OR IsStray(p) THEN Open(p, ElseRule, Error) ELSE Close(p) END
+    END
+  END
+END ForStep;
+
+(* RETURN where none can be. Its value is read, so that what follows is not wrong too. *)
+PROCEDURE ReturnStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; p.now.resume := T.Semicolon;
+    IF ~IsStop(p.token.kind) THEN Open(p, ExpressionRule, None) END
+  ELSE Close(p) END
+END ReturnStep;
+
+(* ---- Expressions ---- *)
+
+PROCEDURE ExpressionStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF p.now.step = 0 THEN p.now.step := 1; Open(p, SumRule, None)
+  ELSIF (p.now.step = 1) & ((kind >= T.Equal) & (kind <= T.GreaterEqual) OR (kind = T.In)) THEN
+    p.now.kind := Relation; Advance(p, text); p.now.step := 2; Open(p, SumRule, None)
+  ELSIF (p.now.step = 1) & (kind = T.Is) THEN p.now.kind := TypeTest; Advance(p, text); p.now.step := 2; Open(p, QualifiedRule, None)
+  ELSE Close(p) END
+END ExpressionStep;
+
+PROCEDURE SumStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF p.now.step = 0 THEN
+    p.now.step := 1; IF (kind = T.Plus) OR (kind = T.Minus) THEN Open(p, SignRule, Sign) ELSE Open(p, ProductRule, None) END
+  ELSIF (kind = T.Plus) OR (kind = T.Minus) OR (kind = T.Or) THEN p.now.kind := Sum; Advance(p, text); Open(p, ProductRule, None)
+  ELSE Close(p) END
+END SumStep;
+
+PROCEDURE SignStep(VAR p: Parser; text: BYTES);
+BEGIN IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; Open(p, ProductRule, None) ELSE Close(p) END
+END SignStep;
+
+PROCEDURE ProductStep(VAR p: Parser; text: BYTES);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF p.now.step = 0 THEN p.now.step := 1; Open(p, FactorRule, None)
+  ELSIF (kind = T.Times) OR (kind = T.Slash) OR (kind = T.Div) OR (kind = T.Mod) OR (kind = T.And) THEN
+    p.now.kind := Product; Advance(p, text); Open(p, FactorRule, None)
+  ELSE Close(p) END
+END ProductStep;
+
+(* Something and its selectors. step 1: any may follow. 2: only an index, as behind a call.
+   3: nothing. state is 1 for a statement: there not even an index follows a call. *)
+PROCEDURE FactorStep(VAR p: Parser; text: BYTES);
+VAR kind, start: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF p.now.step = 0 THEN
+    p.now.step := 3;
+    CASE kind OF
+      T.Name: Leaf(p, text, Name); p.now.step := 1
+    | T.Integer: Leaf(p, text, Integer)
+    | T.Real: Leaf(p, text, Real)
+    | T.Character: Leaf(p, text, Character); p.now.step := 2
+    | T.String, T.Block: ReadString(p, text); p.now.step := 2
+    | T.Nil: Leaf(p, text, Nil)
+    | T.True, T.False: Leaf(p, text, Boolean)
+    | T.Not: Open(p, NotRule, Not)
+    | T.LeftParenthesis: p.now.step := 2; Open(p, GroupRule, Group)
+    | T.LeftBrace: Open(p, SetRule, Set)
+    ELSE Fail(p, text, ExpectedExpression, 0)
+    END
+  ELSIF (kind = T.LeftBracket) & (p.now.step < 3) THEN   (* LIMITS.md#small-steps *)
+    p.now.kind := Designator; IF p.now.step = 2 THEN p.now.step := 3 END;
+    Open(p, IndexRule, Index)
+  ELSIF p.now.step # 1 THEN Close(p)
+  ELSIF kind = T.Period THEN
+    p.now.kind := Designator; start := p.index; Advance(p, text);
+    IF p.token.kind = T.Name THEN Advance(p, text); p.fieldAt := p.taken; AddNode(p, Field, start, p.last, Nothing, FALSE) ELSE Fail(p, text, ExpectedName, 0) END
+  ELSIF kind = T.Arrow THEN p.now.kind := Designator; Leaf(p, text, Dereference)
+  ELSIF kind = T.LeftParenthesis THEN p.now.kind := Designator; Open(p, ArgumentsRule, Arguments)
+  ELSE Close(p) END
+END FactorStep;
+
+PROCEDURE NotStep(VAR p: Parser; text: BYTES);
+BEGIN IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; Open(p, FactorRule, None) ELSE Close(p) END
+END NotStep;
+
+PROCEDURE GroupStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; Open(p, ExpressionRule, None)
+  ELSIF Need(p, text, T.RightParenthesis) THEN Close(p) END
+END GroupStep;
+
+PROCEDURE SetStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; IF p.token.kind # T.RightBrace THEN Open(p, ElementRule, None) END
+  ELSIF p.token.kind = T.Comma THEN Advance(p, text); Open(p, ElementRule, None)
+  ELSIF Need(p, text, T.RightBrace) THEN Close(p) END
+END SetStep;
+
+PROCEDURE ElementStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN p.now.step := 1; Open(p, ExpressionRule, None)
+  ELSIF (p.now.step = 1) & (p.token.kind = T.UpTo) THEN
+    p.now.kind := Range; Advance(p, text); p.now.step := 2; Open(p, ExpressionRule, None)
+  ELSE Close(p) END
+END ElementStep;
+
+PROCEDURE IndexStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN Advance(p, text); p.now.step := 1; Open(p, ExpressionRule, None)
+  ELSIF p.token.kind = T.Comma THEN Advance(p, text); Open(p, ExpressionRule, None)
+  ELSIF Need(p, text, T.RightBracket) THEN Close(p) END
+END IndexStep;
+
+(* An argument may be a type, for some procedures of SYSTEM. *)
+PROCEDURE OpenActual(VAR p: Parser);
+VAR kind: INTEGER;
+BEGIN
+  kind := p.token.kind;
+  IF (kind = T.Array) OR (kind = T.Record) OR (kind = T.Pointer) OR (kind = T.Procedure) THEN Open(p, TypeOfRule, None)
+  ELSE Open(p, ExpressionRule, None) END
+END OpenActual;
+
+(* One name alone, T or M.T, may be a type guard, and then any selector may follow. state is the number of
+   tokens that were taken up to the parenthesis, if the first one inside is a name. Right behind a type guard only
+   another one can stand: step is 2 then. *)
+PROCEDURE ArgumentsStep(VAR p: Parser; text: BYTES);
+VAR guard: BOOLEAN; inside: INTEGER;
+BEGIN
+  IF (p.now.step = 0) & (p.callAt = p.taken) THEN Advance(p, text); p.now.step := 2; Open(p, QualifiedRule, None)
+  ELSIF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; p.now.state := -10; IF p.token.kind = T.Name THEN p.now.state := p.taken END;
+    IF p.token.kind # T.RightParenthesis THEN OpenActual(p) END
+  ELSIF (p.token.kind = T.Comma) & (p.now.step = 1) THEN Advance(p, text); OpenActual(p)
+  ELSE
+    inside := p.taken - p.now.state; guard := (p.now.step = 2) OR (inside = 1) OR (inside = 3) & (p.fieldAt = p.taken);
+    IF Need(p, text, T.RightParenthesis) THEN Close(p); IF ~guard THEN p.finalAt := p.taken END; p.callAt := p.taken; IF ~guard THEN p.now.step := 2 + p.now.state END END
+  END
+END ArgumentsStep;
+
+(* ---- Hints ---- *)
+
+PROCEDURE HintStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.resume := T.RightParenthesis; p.now.step := 1;
+    IF Need(p, text, T.LeftParenthesis) THEN END; OpenPath(p, 2)
+  ELSIF p.token.kind = T.Semicolon THEN
+    Advance(p, text); IF p.token.kind # T.RightParenthesis THEN Open(p, HintFieldRule, HintField) END
+  ELSE IF Need(p, text, T.RightParenthesis) THEN END; Close(p) END
+END HintStep;
+
+PROCEDURE HintFieldStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSIF p.token.kind # T.Name THEN Fail(p, text, ExpectedHintName, 0)
+  ELSE Leaf(p, text, Name); IF Need(p, text, T.Equal) THEN p.now.step := 1; Open(p, HintDataRule, None) END END
+END HintFieldStep;
+
+PROCEDURE HintDataStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 1 THEN Close(p)
+  ELSE
+    p.now.step := 1;
+    CASE p.token.kind OF
+      T.Integer: Leaf(p, text, Integer)
+    | T.True, T.False: Leaf(p, text, Boolean)
+    | T.String: Leaf(p, text, String)
+    | T.LeftBracket: Open(p, HintListRule, HintList)
+    | T.LeftBrace: Open(p, HintRecordRule, HintRecord)
+    ELSE OpenPath(p, 2)
+    END
+  END
+END HintDataStep;
+
+PROCEDURE HintListStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; IF p.token.kind # T.RightBracket THEN Open(p, HintDataRule, None) END
+  ELSIF p.token.kind = T.RightBracket THEN Advance(p, text); Close(p)
+  ELSIF p.token.kind = T.Comma THEN
+    Advance(p, text); IF p.token.kind = T.RightBracket THEN Fail(p, text, ExpectedHintData, 0) ELSE Open(p, HintDataRule, None) END
+  ELSE Fail(p, text, Expected, T.Comma) END
+END HintListStep;
+
+PROCEDURE HintRecordStep(VAR p: Parser; text: BYTES);
+BEGIN
+  IF p.now.step = 0 THEN
+    Advance(p, text); p.now.step := 1; IF p.token.kind # T.RightBrace THEN Open(p, HintFieldRule, HintField) END
+  ELSIF p.token.kind = T.RightBrace THEN Advance(p, text); Close(p)
+  ELSIF p.token.kind = T.Semicolon THEN
+    Advance(p, text); IF p.token.kind = T.RightBrace THEN Fail(p, text, ExpectedHintData, 0) ELSE Open(p, HintFieldRule, HintField) END
+  ELSE Fail(p, text, Expected, T.Semicolon) END
+END HintRecordStep;
+
+END Source.

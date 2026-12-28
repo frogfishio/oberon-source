@@ -1,0 +1,253 @@
+(** Changes a file at its nodes. Edits are collected and made together by Apply,
+   which reads the result again and lets it pass only if everything outside the
+   edits is as it was: every byte, and the tree over them. *)
+MODULE Source.Edit;
+IMPORT Source, Texts := Text;
+
+CONST
+  (** The new file is there, and everything outside the edits is as it was. *)
+  Ok* = 0;
+  (** Two edits touch the same bytes, or one is inside a node that another replaces or removes. *)
+  Overlap* = 5;
+  (** A node is none, or of another file, such as this one before the last Apply. *)
+  OtherFile* = 6;
+  (** The new text has a mistake that was not there. *)
+  NewMistake* = 7;
+  (** The new text has no new mistake, but something outside the edits means something else in it. *)
+  ChangesAround* = 8;
+  TooLarge* = Source.TooLarge; TooDeep* = Source.TooDeep; NoSpace* = Source.NoSpace;
+
+  Replacing = 1; Inserting = 2; Appending = 3; Removing = 4; Cutting = 5;
+  RowSize = 21;           (* Kind, node, place and size of the text. *)   (* LIMITS.md#fields-in-tables *)
+
+TYPE
+  (** The edits of one file, up to Apply. A plain value: nothing needs closing. *)
+  Edits* = RECORD
+    file: Source.File;
+    rows, texts: BYTES; count: INTEGER;
+    strange: BOOLEAN;                      (* One of the nodes was not of the file. *)
+    refused: BOOLEAN; node: INTEGER;       (* The node of the edit that was refused last, or -1. *)
+    reason: STRING
+  END;
+
+  (* An edit while Apply runs. A Remove becomes one Cutting or more, of tokens that stand side by side. *)
+  Item = POINTER TO ItemRecord;
+  ItemRecord = RECORD
+    kind, order: INTEGER;
+    node, parent: INTEGER;                 (* Numbers of nodes. *)
+    first, last: INTEGER;                  (* Tokens. *)
+    emptied: BOOLEAN;                      (* A list that goes because all of its elements do. *)
+    textAt, textSize: INTEGER;             (* In texts. -1 is one blank. *)
+    start, end: INTEGER;                   (* Bytes of the old text that go. *)
+    out: INTEGER;                          (* Where the text starts in the new one. *)
+    newFirst, newLast: INTEGER;            (* The first and last token in it that is no blank and no comment. *)
+    key, sub: INTEGER;                     (* The order in which the items are sorted. *)
+    next: Item
+  END;
+
+(** Start to collect edits of a file. *)
+PROCEDURE Open*(VAR e: Edits; file: Source.File);
+VAR none: BYTES;
+BEGIN
+  e.file := file; e.rows := none; e.texts := none; e.count := 0; e.strange := FALSE; e.refused := FALSE; e.node := -1; e.reason := ""
+END Open;
+
+PROCEDURE Add(VAR e: Edits; kind: INTEGER; n: Source.Node; text: STRING);
+VAR row: ARRAY RowSize OF BYTE; encoded: BYTES;
+
+  PROCEDURE Put(at, size, value: INTEGER);
+  VAR i: INTEGER;
+  BEGIN FOR i := at TO at + size - 1 DO row[i] := value MOD 256; value := value DIV 256 END
+  END Put;
+
+BEGIN
+  IF Source.IsOf(n, e.file) THEN
+    encoded := Texts.Encode(text); Put(0, 1, kind); Put(1, 4, Source.Number(n)); Put(5, 8, LEN(e.texts)); Put(13, 8, LEN(encoded));
+    e.rows := e.rows + BYTES(row); e.texts := e.texts + encoded; INC(e.count)
+  ELSE e.strange := TRUE END
+END Add;
+
+(** Put a text in the place of a node. The comments around the node stay. An operand, a value, a type and every other
+   node that stands alone must become one node again. An element of a list may become several. *)
+PROCEDURE Replace*(VAR e: Edits; n: Source.Node; text: STRING);
+BEGIN Add(e, Replacing, n, text)
+END Replace;
+
+(** Put a text in front of a node, and of the comments right above it. Blanks and separators belong to the text: a
+   statement needs its semicolon, and a declaration its line break. *)
+PROCEDURE Before*(VAR e: Edits; n: Source.Node; text: STRING);
+BEGIN Add(e, Inserting, n, text)
+END Before;
+
+(** Put a text right behind the last byte of a node. A separator that follows the node comes after the text, and a
+   comment on the same line too. Texts for one place come in the order of the calls. *)
+PROCEDURE After*(VAR e: Edits; n: Source.Node; text: STRING);
+BEGIN Add(e, Appending, n, text)
+END After;
+
+(** Take a node away, with what is only there because of it:
+
+   1. Its separator, so that a list stays a list: b goes with one comma from a, b, c.
+   2. The comments that belong to it: those right above it without an empty line between, and one behind it on its last
+      line. In
+
+        (* Sizes. *)
+
+        (* The longest name. *)
+        Longest = 40;    (* As in C. *)
+        Shortest = 1;
+
+      Longest goes with the second and the third comment. The first one has an empty line below it, so that it is a
+      heading, and stays.
+   3. Its line, if nothing else stands there, and the empty lines below it if there is one above it too.
+
+   When the last element of a list goes:
+   - names of a declaration (a, b: INTEGER): the whole declaration goes, by these same rules.
+   - IMPORT, CONST, TYPE and VAR go with their last declaration, but a heading in them stays.
+   - BEGIN of a procedure or a module goes with the last statement.
+   - Parameters, arguments, sets, fields, arms of a CASE and data of a hint: (), {}, RECORD END, CASE x OF END and []
+     stay. They are legal, and P() may need its parentheses for a result.
+   - The other statements, as in IF c THEN END: nothing stays, and that is legal.
+   - The length of an array, an index and a label of an arm cannot be missing: Apply answers NewMistake.
+
+   A node that is in no list and that the grammar needs, such as an operand, is a NewMistake too. *)
+PROCEDURE Remove*(VAR e: Edits; n: Source.Node);
+BEGIN Add(e, Removing, n, "")
+END Remove;
+
+(** The node whose edit was refused by the last Apply. For a NewMistake and for ChangesAround it
+   is the edit that is nearest to the first difference. FALSE if nothing was refused, or if no single edit is the reason. *)
+PROCEDURE Problem*(e: Edits; VAR n: Source.Node): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN found := e.refused & (e.node >= 0); IF found THEN Source.GetNode(e.file, e.node, n) END
+RETURN found
+END Problem;
+
+(** Why the last Apply refused, as a sentence, or "". For a NewMistake it is the mistake. *)
+PROCEDURE Reason*(e: Edits): STRING;
+RETURN e.reason
+END Reason;
+
+(* ---- Lists of items ---- *)
+
+PROCEDURE IsBefore(a, b: Item): BOOLEAN;
+RETURN (a.key < b.key) OR (a.key = b.key) & ((a.sub < b.sub) OR (a.sub = b.sub) & (a.order <= b.order))
+END IsBefore;
+
+PROCEDURE Merge(a, b: Item): Item;
+VAR first, last, one: Item;
+BEGIN
+  first := NIL; last := NIL;
+  WHILE (a # NIL) OR (b # NIL) DO
+    IF (b = NIL) OR (a # NIL) & IsBefore(a, b) THEN one := a; a := a.next ELSE one := b; b := b.next END;
+    IF last = NIL THEN first := one ELSE last.next := one END; last := one
+  END
+RETURN first
+END Merge;
+
+(* Sort the first count items, and leave the others in rest. *)
+PROCEDURE SortPart(list: Item; count: INTEGER; VAR rest: Item): Item;
+VAR a, b: Item;
+BEGIN
+  IF count = 1 THEN a := list; rest := a.next; a.next := NIL
+  ELSE a := SortPart(list, count DIV 2, b); b := SortPart(b, count - count DIV 2, rest); a := Merge(a, b) END
+RETURN a
+END SortPart;
+
+PROCEDURE Sort(VAR list: Item);
+VAR count: INTEGER; i: Item;
+BEGIN
+  count := 0; i := list; WHILE i # NIL DO INC(count); i := i.next END;
+  IF count > 1 THEN list := SortPart(list, count, i) END
+END Sort;
+
+PROCEDURE Release(VAR list: Item);
+VAR i: Item;
+BEGIN WHILE list # NIL DO i := list; list := i.next; FREE(i) END
+END Release;
+
+(* A new item in front of a list. *)
+PROCEDURE Push(VAR list: Item; kind, order, node: INTEGER; VAR status: INTEGER);
+VAR i: Item;
+BEGIN
+  NEW(i);
+  IF i = NIL THEN status := NoSpace
+  ELSE
+    i.kind := kind; i.order := order; i.node := node; i.parent := -1; i.first := 0; i.last := 0; i.emptied := FALSE; i.textAt := 0; i.textSize := 0;
+    i.start := 0; i.end := 0; i.out := 0; i.newFirst := -1; i.newLast := -1; i.key := 0; i.sub := 0; i.next := list; list := i
+  END
+END Push;
+
+PROCEDURE Refuse(VAR e: Edits; i: Item; status: INTEGER; reason: STRING; VAR result: INTEGER);
+BEGIN result := status; e.refused := TRUE; e.reason := reason; e.node := -1; IF i # NIL THEN e.node := i.node END
+END Refuse;
+
+(* ---- Collecting ---- *)
+
+PROCEDURE Number(data: BYTES; at, size: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN value := 0; WHILE size > 0 DO DEC(size); value := 256 * value + data[at + size] END
+RETURN value
+END Number;
+
+PROCEDURE SetNode(i: Item; file: Source.File; number: INTEGER);
+VAR n, up: Source.Node;
+BEGIN
+  Source.GetNode(file, number, n); i.node := number; i.first := Source.FirstToken(n); i.last := Source.LastToken(n); i.parent := -1;
+  IF Source.Parent(n, up) THEN i.parent := Source.Number(up) END
+END SetNode;
+
+(* A node with the same bytes as the one around it, such as the name in a call without arguments, goes as that one. *)
+PROCEDURE Widen(i: Item; file: Source.File);
+VAR up: Source.Node; more: BOOLEAN;
+BEGIN
+  more := i.parent >= 0;
+  WHILE more DO
+    Source.GetNode(file, i.parent, up); more := (Source.FirstToken(up) = i.first) & (Source.LastToken(up) = i.last);
+    IF more THEN SetNode(i, file, i.parent); more := i.parent >= 0 END
+  END
+END Widen;
+
+PROCEDURE Load(e: Edits; VAR removals, others: Item; VAR status: INTEGER);
+VAR i, at, kind: INTEGER; one: Item;
+BEGIN
+  i := 0;
+  WHILE (i < e.count) & (status = Ok) DO
+    at := RowSize * i; kind := e.rows[at];
+    IF kind = Removing THEN Push(removals, kind, i, 0, status); one := removals ELSE Push(others, kind, i, 0, status); one := others END;
+    IF status = Ok THEN
+      SetNode(one, e.file, Number(e.rows, at + 1, 4)); one.textAt := Number(e.rows, at + 5, 8); one.textSize := Number(e.rows, at + 13, 8);
+      IF kind = Removing THEN Widen(one, e.file) END
+    END;
+    INC(i)
+  END
+END Load;
+
+(* No edit may be inside a node that goes, and none at a node that is removed. The numbers of the nodes inside
+   another are those right below its own, so one look at each item from the last node to the first is enough. *)
+PROCEDURE CheckInside(VAR e: Edits; VAR removals, others: Item; VAR status: INTEGER);
+VAR all, i: Item; node, first: INTEGER; whole: BOOLEAN;
+
+  PROCEDURE Order(list: Item);
+  BEGIN
+    WHILE list # NIL DO
+      list.key := -list.node; IF list.kind = Removing THEN list.sub := 0 ELSIF list.kind = Replacing THEN list.sub := 1 ELSE list.sub := 2 END;   (* LIMITS.md#small-steps *)
+      list := list.next
+    END
+  END Order;
+
+BEGIN
+  Order(removals); Order(others); Sort(removals); Sort(others); all := Merge(removals, others); removals := NIL; others := NIL;
+  node := -1; first := 0; whole := FALSE;                (* The last node that goes, and whether it is removed. *)
+  WHILE all # NIL DO
+    i := all; all := i.next;
+    IF (status = Ok) & (node >= 0) THEN
+      IF (i.node = node) & (whole OR (i.sub < 2)) THEN Refuse(e, i, Overlap, "another edit replaces or removes the same node", status)   (* LIMITS.md#small-steps *)
+      ELSIF (i.node < node) & (i.first >= first) THEN Refuse(e, i, Overlap, "the node is inside one that another edit replaces or removes", status) END
+    END;
+    IF i.sub < 2 THEN node := i.node; first := i.first; whole := i.sub = 0 END;   (* LIMITS.md#small-steps *)
+    IF i.kind = Removing THEN i.next := removals; removals := i ELSE i.next := others; others := i END
+  END
+END CheckInside;
+
+END Source.Edit.

@@ -1,0 +1,44 @@
+(* Prints each declaration that is not exported, and each import, that nothing uses: unused FILE ... *)
+MODULE Main;
+IMPORT Source, Names := Source.Names, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;      (* No source is as large, and a wrong path should not fill the memory. *)
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+(* The name behind END is a use too, but not one that needs the declaration. A program starts with main. *)
+PROCEDURE IsUsed(names: Names.Names; declaration: Source.Node): BOOLEAN;
+VAR uses: Names.Uses; use: Source.Node; number: INTEGER; used: BOOLEAN;
+BEGIN
+  used := Source.NameOf(declaration) = "main"; ASSERT(Names.FindUses(names, declaration, uses) = Names.Ok);
+  WHILE ~used & (Names.NextUse(names, uses, number, use) = Names.Ok) DO used := Source.Role(use) # Source.Closing END
+RETURN used
+END IsUsed;
+
+PROCEDURE Show(names: Names.Names; file: Source.File);
+VAR n: Source.Node; w: Source.Walker;
+BEGIN
+  Source.Root(file, n); Source.Walk(n, w);
+  WHILE Source.Step(w, n) DO
+    IF Source.Kind(n) = Source.ProcedureType THEN Source.Skip(w) END;       (* The names of its parameters are there to be read. *)
+    IF ((Source.Kind(n) = Source.Definition) & ~Source.IsExported(n) OR (Source.Kind(n) = Source.Import)) & ~IsUsed(names, n) THEN
+      Print(Names.PlaceOf(names, n) + ": " + Source.NameOf(n) + " is not used")
+    END
+  END
+END Show;
+
+
+PROCEDURE main(): INTEGER;
+VAR names: Names.Names; file: Source.File; text: BYTES; path: STRING; report: Files.Report; i, result: INTEGER;
+BEGIN
+  Names.Open(names); result := ORD(Process.ArgumentCount() = 0); IF result = 1 THEN Print("usage: unused FILE ...") END;
+  FOR i := 0 TO Process.ArgumentCount() - 1 DO
+    IF (Process.Argument(i, path) # Process.Ok) OR (Files.ReadAll(path, MaxFile, text, report) # 0) OR (Source.Parse(text, file) > Source.Syntax) OR
+      (Names.Add(names, file, path) # Names.Ok) THEN Print("cannot read " + path + ", or it is there twice"); result := 1 END
+  END;
+  IF (result = 0) & (Names.Resolve(names) = Names.Ok) THEN FOR i := 0 TO Names.FileCount(names) - 1 DO Names.GetFile(names, i, file); Show(names, file) END END;
+  Names.Close(names)
+RETURN result END main;
+END Main.

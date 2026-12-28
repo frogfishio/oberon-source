@@ -1,0 +1,382 @@
+(* Texts with the trees, the mistakes and the owners of comments that they give. *)
+MODULE Cases;
+IMPORT Source;
+
+CONST
+  (* What a text is. The rest of a module is put around it. *)
+  Whole* = 0; Declaration* = 1; Statement* = 2; Expression* = 3;
+
+TYPE Visitor* = PROCEDURE (where: INTEGER; text: BYTES; wanted: STRING);
+
+PROCEDURE Byte*(value: INTEGER): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := value RETURN BYTES(one)
+END Byte;
+
+(* The module around a text. What it is about starts on line 2, except for a whole one. *)
+PROCEDURE Wrapped*(where: INTEGER; text: BYTES): BYTES;
+VAR before: BYTES;
+BEGIN
+  IF where = Declaration THEN before := BYTES("MODULE M;\n"::bytes)
+  ELSIF where # Whole THEN
+    before := BYTES("MODULE M; VAR a, b: INTEGER; x: ARRAY 9 OF INTEGER; q: BOOLEAN; PROCEDURE N; END N; "::bytes) +
+      BYTES("PROCEDURE F(i: INTEGER): INTEGER; RETURN i END F; BEGIN\n"::bytes);
+    IF where = Expression THEN before := before + BYTES("a := "::bytes) END
+  END;
+  IF where # Whole THEN text := before + text + BYTES("\nEND M."::bytes) END
+RETURN text
+END Wrapped;
+
+PROCEDURE Parse*(where: INTEGER; text: BYTES; VAR f: Source.File): INTEGER;
+RETURN Source.Parse(Wrapped(where, text), f)
+END Parse;
+
+PROCEDURE Trees*(try: Visitor);
+BEGIN
+  try(Whole, BYTES("MODULE A; END A."::bytes), "Module(naming:Path<A> closing:Path<A>)");
+  try(Whole, BYTES("MODULE Net.Http; IMPORT In, B := Net.Core; BEGIN In.Go END Net.Http."::bytes),
+    "Module(naming:Path<Net.Http> Imports(Import(Path<In>) Import(naming:Name<B> Path<Net.Core>)) body:Statements(Call(Designator(Name<In> Field<.Go>))) closing:Path<Net.Http>)");
+  try(Whole, BYTES("@hint(json.derive; name = \"x\"; list = [1, TRUE, a.b]; more = {k = 1; l = []})\nMODULE A; END A."::bytes),
+    "Module(Hint(Path<json.derive> HintField(naming:Name<name> value:String<\"x\">) HintField(naming:Name<list> value:HintList(Integer<1> Boolean<TRUE> Path<a.b>)) HintField(naming:Name<more> value:HintRecord(HintField(naming:Name<k> value:Integer<1>) HintField(naming:Name<l> value:HintList<[]>)))) naming:Path<A> closing:Path<A>)");
+  try(Declaration, BYTES("CONST a* = 1; b = \"x\"\u{3A}:raw;"::bytes),
+    "Constants(Constant(naming:Definition<a*> value:Integer<1>) Constant(naming:Definition<b> value:String<\"x\"\u{3A}:raw>))");
+  try(Declaration, BYTES("TYPE A = B; C* = ARRAY 3, n OF Net.D; E = POINTER TO RECORD END;"::bytes),
+    "Types(TypeDeclaration(naming:Definition<A> type:Name<B>) TypeDeclaration(naming:Definition<C*> type:ArrayType(length:Integer<3> length:Name<n> element:Qualified(Name<Net> Name<D>))) TypeDeclaration(naming:Definition<E> type:PointerType(type:RecordType<RECORD END>)))");
+  try(Declaration, BYTES("TYPE R = RECORD (M.B) a*, b: T; c: ARRAY 2 OF RECORD x: T END END;"::bytes),
+    "Types(TypeDeclaration(naming:Definition<R> type:RecordType(base:Qualified(Name<M> Name<B>) FieldList(naming:Definition<a*> naming:Definition<b> type:Name<T>) FieldList(naming:Definition<c> type:ArrayType(length:Integer<2> element:RecordType(FieldList(naming:Definition<x> type:Name<T>)))))))");
+  try(Declaration, BYTES("TYPE P = PROCEDURE; Q = PROCEDURE (VAR a, b: T; c: ARRAY OF ARRAY OF M.T): T;"::bytes),
+    "Types(TypeDeclaration(naming:Definition<P> type:ProcedureType<PROCEDURE>) TypeDeclaration(naming:Definition<Q> type:ProcedureType(Signature(ParameterList VAR(naming:Definition<a> naming:Definition<b> type:Name<T>) ParameterList(naming:Definition<c> type:OpenArray(element:OpenArray(element:Qualified(Name<M> Name<T>)))) result:Name<T>))))");
+  try(Declaration, BYTES("TYPE @hint(a.b) T = INTEGER; @hint(c.d) PROCEDURE P; END P;"::bytes),
+    "Types(TypeDeclaration(Hint(Path<a.b>) naming:Definition<T> type:Name<INTEGER>)) Procedure(Hint(Path<c.d>) naming:Definition<P> closing:Name<P>)");
+  try(Declaration, BYTES("VAR a, b*: INTEGER; p: POINTER TO R;"::bytes),
+    "Variables(VariableList(naming:Definition<a> naming:Definition<b*> type:Name<INTEGER>) VariableList(naming:Definition<p> type:PointerType(type:Name<R>)))");
+  try(Declaration, BYTES("PROCEDURE P*; END P;"::bytes), "Procedure(naming:Definition<P*> closing:Name<P>)");
+  try(Declaration, BYTES("PROCEDURE F(a: T): T; VAR b: T; PROCEDURE G; END G; BEGIN G RETURN a + b END F;"::bytes),
+    "Procedure(naming:Definition<F> Signature(ParameterList(naming:Definition<a> type:Name<T>) result:Name<T>) Variables(VariableList(naming:Definition<b> type:Name<T>)) Procedure(naming:Definition<G> closing:Name<G>) body:Statements(Call(Name<G>)) value:Sum(Name<a> + Name<b>) closing:Name<F>)");
+  try(Declaration, BYTES("EXTERN \"C\" PROCEDURE Exit*(code: INTEGER) [\"exit\"]; EXTERN \"C\" PROCEDURE Get(): INTEGER;"::bytes),
+    "Foreign(convention:String<\"C\"> naming:Definition<Exit*> Signature(ParameterList(naming:Definition<code> type:Name<INTEGER>)) link:String<\"exit\">) Foreign(convention:String<\"C\"> naming:Definition<Get> Signature(result:Name<INTEGER>))");
+  try(Statement, BYTES("a := 1; F(2); N; N()"::bytes),
+    "Assignment(target:Name<a> value:Integer<1>) Call(Designator(Name<F> Arguments(Integer<2>))) Call(Name<N>) Call(Designator(Name<N> Arguments<()>))");
+  try(Statement, BYTES("IF q THEN a := 1 ELSIF ~q THEN ELSE N END"::bytes),
+    "If(Branch(condition:Name<q> body:Statements(Assignment(target:Name<a> value:Integer<1>))) Branch(condition:Not(Name<q>)) Else(body:Statements(Call(Name<N>))))");
+  try(Statement, BYTES("WHILE q DO N ELSIF a = b DO END; REPEAT N UNTIL q"::bytes),
+    "While(Branch(condition:Name<q> body:Statements(Call(Name<N>))) Branch(condition:Relation(left:Name<a> = right:Name<b>))) Repeat(body:Statements(Call(Name<N>)) condition:Name<q>)");
+  try(Statement, BYTES("FOR a := 1 TO 9 BY 2 DO N END; FOR a := 1 TO b DO END"::bytes),
+    "For(target:Name<a> from:Integer<1> to:Integer<9> by:Integer<2> body:Statements(Call(Name<N>))) For(target:Name<a> from:Integer<1> to:Name<b>)");
+  try(Statement, BYTES("CASE a OF | 1, 3 .. 5: N; | M.x: | T: ELSE N END"::bytes),
+    "Case(condition:Name<a> Arm(label:Integer<1> label:Range(left:Integer<3> right:Integer<5>) body:Statements(Call(Name<N>))) Arm(label:Qualified(Name<M> Name<x>)) Arm(label:Name<T>) Else(body:Statements(Call(Name<N>))))");
+  try(Statement, BYTES("DEFER N; DEFER M.Close(a);;"::bytes),
+    "Defer(Call(Name<N>)) Defer(Call(Designator(Name<M> Field<.Close> Arguments(Name<a>))))");
+  try(Expression, BYTES("1"::bytes), "value:Integer<1>");
+  try(Expression, BYTES("-a * b + 1.5 - 0AX"::bytes), "value:Sum(- Sign(Product(Name<a> * Name<b>)) + Real<1.5> - Character<0AX>)");
+  try(Expression, BYTES("a OR b & ~q OR (a = b)"::bytes),
+    "value:Sum(Name<a> OR Product(Name<b> & Not(Name<q>)) OR Group(Relation(left:Name<a> = right:Name<b>)))");
+  try(Expression, BYTES("a DIV b MOD 3 / 2 < b"::bytes),
+    "value:Relation(left:Product(Name<a> DIV Name<b> MOD Integer<3> / Integer<2>) < right:Name<b>)");
+  try(Expression, BYTES("p.a[1, i + 1].b^.c(T).d(1, \"x\")[3]"::bytes),
+    "value:Designator(Name<p> Field<.a> Index(Integer<1> Sum(Name<i> + Integer<1>)) Field<.b> Dereference<^> Field<.c> Arguments(Name<T>) Field<.d> Arguments(Integer<1> String<\"x\">) Index(Integer<3>))");
+  try(Expression, BYTES("p(M.T).x"::bytes), "value:Designator(Name<p> Arguments(Designator(Name<M> Field<.T>)) Field<.x>)");
+  try(Expression, BYTES("{} + {1, a .. b} - {2}"::bytes), "value:Sum(Set<{}> + Set(Integer<1> Range(left:Name<a> right:Name<b>)) - Set(Integer<2>))");
+  try(Expression, BYTES("p IS M.T"::bytes), "value:TypeTest(left:Name<p> right:Qualified(Name<M> Name<T>))");
+  try(Expression, BYTES("a IN s"::bytes), "value:Relation(left:Name<a> IN right:Name<s>)");
+  try(Expression, BYTES("\"abc\"[0] = NIL"::bytes), "value:Relation(left:Designator(String<\"abc\"> Index(Integer<0>)) = right:Nil<NIL>)");
+  try(Expression, BYTES("SYSTEM.SIZE(ARRAY 3 OF INTEGER)"::bytes),
+    "value:Designator(Name<SYSTEM> Field<.SIZE> Arguments(ArrayType(length:Integer<3> element:Name<INTEGER>)))");
+  try(Expression, BYTES("+a"::bytes), "+ value:Sign(Name<a>)");
+  try(Whole, BYTES("\u{FEFF}MODULE M; END M."::bytes), "Module(naming:Path<M> closing:Path<M>)")
+END Trees;
+
+PROCEDURE Mistakes*(try: Visitor);
+BEGIN
+  try(Whole, BYTES(""::bytes), "1:1 expected MODULE, found \"\"");
+  try(Whole, BYTES("MODULE"::bytes), "1:7 expected module name");
+  try(Whole, BYTES("MODULE M"::bytes), "1:9 expected ;, found \"\"");
+  try(Whole, BYTES("MODULE M;"::bytes), "1:10 expected END, found \"\"");
+  try(Whole, BYTES("MODULE M; END"::bytes), "1:14 expected M, found \"\"");
+  try(Whole, BYTES("MODULE M; END M"::bytes), "1:16 expected ., found \"\"");
+  try(Whole, BYTES("MODULE M; END B."::bytes), "1:15 expected M, found \"B\"");
+  try(Whole, BYTES("MODULE M; END M. x"::bytes), "1:18 expected end of source");
+  try(Whole, BYTES("PROCEDURE P; END P;"::bytes), "1:1 expected MODULE, found \"PROCEDURE\"; 1:20 expected END, found \"\"");
+  try(Whole, BYTES("MODULE M.; END M."::bytes), "1:10 expected module name");
+  try(Whole, BYTES("MODULE M; IMPORT; END M."::bytes), "1:17 expected module name");
+  try(Whole, BYTES("MODULE M; IMPORT B C; END M."::bytes), "1:20 expected ;, found \"C\"");
+  try(Whole, BYTES("MODULE M; VAR a: INTEGER; IMPORT B; END M."::bytes), "1:27 expected END, found \"IMPORT\"");
+  try(Whole, BYTES("@hint(a) END M."::bytes), "1:10 expected MODULE, found \"END\"");
+  try(Whole, BYTES("@hint(a; b) MODULE M; END M."::bytes), "1:11 expected =, found \")\"");
+  try(Whole, BYTES("@hint(a; b = [1,]) MODULE M; END M."::bytes), "1:17 expected data after separator");
+  try(Declaration, BYTES("CONST a 1; b = 2; c = ;"::bytes), "2:9 expected =, found \"1\"; 2:23 expected expression, found \";\"");
+  try(Declaration, BYTES("CONST a = 1 b = 2;"::bytes), "2:13 expected ;, found \"b\"");
+  try(Declaration, BYTES("CONST a = 1; VAR b: INTEGER; CONST c = 1;"::bytes), "2:30 expected END, found \"CONST\"");
+  try(Declaration, BYTES("TYPE A = ; B = ARRAY OF INTEGER; C = ARRAY 3 INTEGER; D = 5;"::bytes),
+    "2:10 expected type name; 2:22 open arrays require a formal parameter; 2:46 expected OF, found \"INTEGER\"; 2:59 expected type name");
+  try(Declaration, BYTES("TYPE R = RECORD a: INTEGER; END;"::bytes), "2:29 expected field name after ;");
+  try(Declaration, BYTES("TYPE R = RECORD a INTEGER; b: INTEGER END; S = RECORD (;"::bytes),
+    "2:19 expected :, found \"INTEGER\"; 2:56 expected type name; 3:5 expected ;, found \"M\"");
+  try(Declaration, BYTES("TYPE P = POINTER R; Q = PROCEDURE (a);"::bytes), "2:18 expected TO, found \"R\"; 2:37 expected :, found \")\"");
+  try(Declaration, BYTES("VAR a, : INTEGER; b INTEGER; c: INTEGER d: INTEGER;"::bytes),
+    "2:8 expected identifier; 2:21 expected :, found \"INTEGER\"; 2:41 expected ;, found \"d\"");
+  try(Declaration, BYTES("PROCEDURE ; END P;"::bytes), "2:11 expected identifier");
+  try(Declaration, BYTES("PROCEDURE P END P;"::bytes), "2:13 expected ;, found \"END\"");
+  try(Declaration, BYTES("PROCEDURE P(a: INTEGER;); END P;"::bytes), "2:24 expected a unique parameter name");
+  try(Declaration, BYTES("PROCEDURE P(a INTEGER; b: INTEGER); END P; PROCEDURE Q; END R;"::bytes),
+    "2:15 expected :, found \"INTEGER\"; 2:61 expected Q, found \"R\"");
+  try(Declaration, BYTES("PROCEDURE F(): INTEGER; END F;"::bytes), "2:25 expected RETURN, found \"END\"");
+  try(Declaration, BYTES("PROCEDURE F(): INTEGER; BEGIN END F;"::bytes), "2:31 expected RETURN, found \"END\"");
+  try(Declaration, BYTES("PROCEDURE P; BEGIN RETURN 1 END P;"::bytes), "2:20 expected END, found \"RETURN\"");
+  try(Declaration, BYTES("PROCEDURE F(): INTEGER; RETURN 1; END F; PROCEDURE P; END P;"::bytes), "2:33 expected END, found \";\"");
+  try(Declaration, BYTES("PROCEDURE P; CONST a* = 1; EXTERN \"C\" PROCEDURE Q; END P;"::bytes),
+    "2:21 a local declaration cannot be exported, including a field of a local record; 2:28 EXTERN declarations are allowed only at module level");
+  try(Declaration, BYTES("PROCEDURE P; VAR a: INTEGER; BEGIN IF a = 1 THEN a := 2 END P; PROCEDURE Q; END Q;"::bytes),
+    "2:61 expected END, found \"P\"");
+  try(Declaration, BYTES("PROCEDURE P; BEGIN END; END P; PROCEDURE Q; END Q;"::bytes), "2:23 expected P, found \";\"; 2:29 expected M, found \"P\"");
+  try(Declaration, BYTES("PROCEDURE P; BEGIN PROCEDURE Q; END Q;"::bytes), "2:20 expected assignment or procedure call");
+  try(Declaration, BYTES("EXTERN PROCEDURE P; EXTERN \"C\"\u{3A}:raw PROCEDURE Q; EXTERN \"C\" PROCEDURE R [1];"::bytes),
+    "2:8 expected foreign string; 2:31 foreign convention and link name must be untagged; 2:74 expected foreign string");
+  try(Declaration, BYTES("@hint(a) CONST b = 1;"::bytes), "2:10 expected PROCEDURE after declaration hint");
+  try(Declaration, BYTES("CONST a = \"x\"\u{3A}:foo; b = \"x\" \u{3A}:raw; c = \"x\"\u{3A}: raw;"::bytes),
+    "2:16 unknown literal tag \u{3A}:foo; 2:29 tag must touch the literal; 2:46 space after \u{3A}:");
+  try(Declaration, BYTES("CONST a = \"x; b = 2;"::bytes), "2:11 line break in string literal; 3:1 expected ;, found \"END\"");
+  try(Declaration, BYTES("CONST a = 1 $ 2; b = 99999999999999999999;"::bytes),
+    "2:13 invalid character '$'; 2:22 invalid or out-of-range INTEGER literal");
+  try(Statement, BYTES("a"::bytes), "");
+  try(Statement, BYTES("a b"::bytes), "2:3 expected :=, found \"b\"");
+  try(Statement, BYTES("a = 1"::bytes), "2:3 expected :=, found \"=\"");
+  try(Statement, BYTES("P(1) := 9"::bytes), "2:6 expected END, found \":=\"");
+  try(Statement, BYTES("P(q.a = 1) := 9; a b"::bytes), "2:12 expected END, found \":=\"; 2:20 expected :=, found \"b\"");
+  try(Statement, BYTES("P(1)[0] := 1; a b"::bytes), "2:5 expected END, found \"[\"; 2:17 expected :=, found \"b\"");
+  try(Statement, BYTES("DEFER P()[0]"::bytes), "2:10 expected END, found \"[\"");
+  try(Statement, BYTES("p(Q)(1)"::bytes), "2:6 expected type name");
+  try(Statement, BYTES("x := p(Q)(); p(Q)(Q = 1)"::bytes), "2:11 expected type name; 2:21 expected ), found \"=\"");
+  try(Statement, BYTES("p(Q)(Q, R).x := 1"::bytes), "2:7 expected ), found \",\"");
+  try(Statement, BYTES("p(Q)(M.Q)(Q).x := p(q)[1] + p(Q)("::bytes), "3:1 expected type name");
+  try(Statement, BYTES("a := ; b := 2; a :="::bytes), "2:6 expected expression, found \";\"; 3:1 expected expression, found \"END\"");
+  try(Statement, BYTES("a := 1 2; b := (1; a := x[1; b := x[]"::bytes),
+    "2:8 expected END, found \"2\"; 2:18 expected ), found \";\"; 2:28 expected ], found \";\"; 2:37 expected expression, found \"]\"");
+  try(Statement, BYTES("a := F(1; a := F(,1); N(; N() b"::bytes),
+    "2:9 expected ), found \";\"; 2:18 expected expression, found \",\"; 2:25 expected expression, found \";\"; 2:31 expected END, found \"b\"");
+  try(Statement, BYTES("a := F(1,)"::bytes), "2:10 expected expression, found \")\"");
+  try(Statement, BYTES("IF q a := 1 END; N N"::bytes), "2:6 expected THEN, found \"a\"; 2:20 expected :=, found \"N\"");
+  try(Statement, BYTES("IF q THEN a := 1"::bytes), "3:5 expected END, found \"M\"");
+  try(Statement, BYTES("IF q THEN a := 1 b END; a b"::bytes), "2:18 expected END, found \"b\"; 2:27 expected :=, found \"b\"");
+  try(Statement, BYTES("IF q THEN ELSE ELSE N END; a b"::bytes), "2:16 expected END, found \"ELSE\"; 2:30 expected :=, found \"b\"");
+  try(Statement, BYTES("IF THEN END; WHILE DO END"::bytes), "2:4 expected expression, found \"THEN\"; 2:20 expected expression, found \"DO\"");
+  try(Statement, BYTES("IF q THEN RETURN a END; a b"::bytes), "2:11 expected END, found \"RETURN\"; 2:27 expected :=, found \"b\"");
+  try(Statement, BYTES("IF q THEN UNTIL END"::bytes), "2:11 expected END, found \"UNTIL\"");
+  try(Statement, BYTES("WHILE q a := 1 END; WHILE q DO a := 1 UNTIL"::bytes),
+    "2:9 expected DO, found \"a\"; 2:39 expected END, found \"UNTIL\"; 3:5 expected END, found \"M\"");
+  try(Statement, BYTES("REPEAT a := 1 END; N N"::bytes), "2:15 expected UNTIL, found \"END\"; 2:22 expected :=, found \"N\"");
+  try(Statement, BYTES("REPEAT a := 1 b UNTIL q; REPEAT UNTIL"::bytes), "2:15 expected UNTIL, found \"b\"; 3:1 expected expression, found \"END\"");
+  try(Statement, BYTES("FOR a = 1 TO 2 DO END; FOR 1 := 1 TO 2 DO END; FOR a := 1 DO END"::bytes),
+    "2:7 FOR requires a variable name followed by :=; 2:28 FOR requires a variable name; 2:59 expected TO, found \"DO\"");
+  try(Statement, BYTES("FOR a := 1 TO 2 a := 1 END; FOR a := 1 TO 2 BY DO END"::bytes),
+    "2:17 expected DO, found \"a\"; 2:48 expected expression, found \"DO\"");
+  try(Statement, BYTES("CASE a 1: END; CASE a OF 1 a := 1 END"::bytes),
+    "2:8 expected OF, found \"1\"; 2:28 expected '..', ',' or ':' after CASE label");
+  try(Statement, BYTES("CASE a OF 1, END; CASE a OF 1 ..: END; CASE a OF -1: END"::bytes),
+    "2:14 expected a CASE literal or named constant; 2:33 expected a CASE literal or named constant; 2:50 expected a CASE literal or named constant");
+  try(Statement, BYTES("CASE a OF 1: a := 1 ; 2: END; N N"::bytes), "2:23 expected assignment or procedure call; 2:33 expected :=, found \"N\"");
+  try(Statement, BYTES("DEFER a := 1; DEFER IF q THEN END; N N"::bytes),
+    "2:9 expected a procedure call; 2:21 expected assignment or procedure call; 2:38 expected :=, found \"N\"");
+  try(Statement, BYTES("ELSE a := 1; a b"::bytes), "2:1 expected END, found \"ELSE\"; 2:16 expected :=, found \"b\"");
+  try(Statement, BYTES("); a b"::bytes), "2:1 expected assignment or procedure call; 2:6 expected :=, found \"b\"");
+  try(Statement, BYTES("THEN; a b; BEGIN; 1 := 2"::bytes),
+    "2:1 expected assignment or procedure call; 2:9 expected :=, found \"b\"; 2:12 expected assignment or procedure call; 2:19 expected assignment or procedure call");
+  try(Statement, BYTES("a := F(1)(2); a := F(1).x; a := (a).b; a := (a)^; a := NIL.x"::bytes),
+    "2:10 expected END, found \"(\"; 2:24 expected END, found \".\"; 2:36 expected END, found \".\"; 2:48 expected END, found \"^\"; 2:59 expected END, found \".\"");
+  try(Statement, BYTES("a := x.1; a := {1, ; a := {1 ..}; a := {1 .. 2; a := ~"::bytes),
+    "2:8 expected identifier; 2:20 expected expression, found \";\"; 2:32 expected expression, found \"}\"; 2:47 expected }, found \";\"; 3:1 expected expression, found \"END\"");
+  try(Statement, BYTES("a := 1 +; a := + - 1; a := 1 * - 1; q := a = b = q"::bytes),
+    "2:9 expected expression, found \";\"; 2:18 expected expression, found \"-\"; 2:32 expected expression, found \"-\"; 2:48 expected END, found \"=\"");
+  try(Statement, BYTES("a := a IS 1; a := NOT q; a : = 1; a + 1"::bytes),
+    "2:11 expected type name; 2:23 expected END, found \"q\"; 2:28 expected :=, found \":\"; 2:37 expected :=, found \"+\"");
+  try(Statement, BYTES("a := 1 END; a := 2"::bytes), "2:11 expected M, found \";\"");
+  try(Statement, BYTES("a := 1; RETURN 1; a b"::bytes), "2:9 expected END, found \"RETURN\"; 2:21 expected :=, found \"b\"");
+  try(Statement, BYTES("a := !q; a := \"x"::bytes), "2:6 use ~ for NOT or # for not-equal; 2:15 line break in string literal")
+END Mistakes;
+
+PROCEDURE Comments*(try: Visitor);
+BEGIN
+  try(Whole, BYTES("(** Of the module. *)\n(* Another. *)\nMODULE A; (* after *)\n(* before the end *)\nEND A. (* last *)\n(* very last *)"::bytes),
+    "above Module A; above Module A; inside Module A; inside Module A; after Module A; inside Module A");
+  try(Whole, BYTES("(* Licence. *)\n\nMODULE A;\nIMPORT B, (* b *)\n  C; (* c *)\nEND A."::bytes), "inside Module A; after Import B; after Import C");
+  try(Declaration, BYTES("CONST\n  (* First. *)\n  a = 1; (* one *)\n  b = 2; (** two *)\n\n  (* Alone. *)\n\n  c = (* inside *) 3;"::bytes),
+    "above Constant a; after Constant a; after Constant b; inside Constants a; inside Constant c");
+  try(Declaration, BYTES("(* The constants. *)\nCONST a = 1; (** A. *) b = 2; (* b, *) (* twice *)"::bytes),
+    "above Constants a; after Constant a; after Constant b; after Constant b");
+  try(Declaration, BYTES("TYPE R = RECORD (* of the record *)\n  a, (* x *)\n  b: INTEGER; (* y *)\n  (* z *)\n  c: INTEGER (* w *)\nEND; (* R *)"::bytes),
+    "inside TypeDeclaration R; inside FieldList a; after FieldList a; above FieldList c; after FieldList c; after TypeDeclaration R");
+  try(Declaration, BYTES("(* Adds. *)\nPROCEDURE Add(a: INTEGER; (* left *)\n  b: INTEGER (* right *)); (* head *)\nVAR c: INTEGER; (* sum *)\nBEGIN\n  (* Does nothing. *)\n  c := 1 (* c *);\n  (* Lost. *)\n\nEND Add; (* Add *)"::bytes),
+    "above Procedure Add; after ParameterList a; after ParameterList b; inside Procedure Add; after VariableList c; above Assignment c; after Assignment c; inside Procedure Add; after Procedure Add");
+  try(Statement, BYTES("IF q THEN (* yes *)\n  a := 1 (* one *)\n  (* two *)\nELSE (* no *) END; (* end *)\n(* loop *)\nWHILE q DO (* nothing *) END"::bytes),
+    "inside Branch q; after Assignment a; above Else; after Else; after If; above While; after Branch q");
+  try(Statement, BYTES("CASE a OF (* which *)\n  1: a := 2 (* two *)\n  (* or *)\n| 2: (* none *)\nEND"::bytes),
+    "inside Case a; after Assignment a; inside Case a; after Arm");
+  try(Statement, BYTES("! Line.\na := 1; ! one\n! two\n"::bytes), "above Assignment a; after Assignment a; inside Module M")
+END Comments;
+
+(* Quoted literals of version 1.3 with the first mistake that oberon 1.3.0 finds in each. *)
+PROCEDURE Encoded*(try: Visitor);
+BEGIN
+  try(Declaration, BYTES("CONST a = \"0\"\u{3A}:hex;"::bytes), "2:12 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"0g\"\u{3A}:hex;"::bytes), "2:13 invalid character 'g' in hex literal");
+  try(Declaration, BYTES("CONST a = \" 00\"\u{3A}:hex;"::bytes), "2:12 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"00 \"\u{3A}:hex;"::bytes), "2:14 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"0 0\"\u{3A}:hex;"::bytes), "2:12 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"00  ff\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"00\\t11\"\u{3A}:hex;"::bytes), "2:14 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \" \"\u{3A}:hex;"::bytes), "2:12 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"00\\\\x\"\u{3A}:hex;"::bytes), "2:14 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"é0\"\u{3A}:hex;"::bytes), "2:12 invalid character 'é' in hex literal");
+  try(Declaration, BYTES("CONST a = \"00 1\"\u{3A}:hex;"::bytes), "2:15 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"00 1é\"\u{3A}:hex;"::bytes), "2:16 invalid character 'é' in hex literal");
+  try(Declaration, BYTES("CONST a = \"0é\"\u{3A}:hex;"::bytes), "2:13 invalid character 'é' in hex literal");
+  try(Declaration, BYTES("CONST a = \"00,11\"\u{3A}:hex;"::bytes), "2:14 invalid character ',' in hex literal");
+  try(Declaration, BYTES("CONST a = \"é\"\u{3A}:hex;"::bytes), "2:12 invalid character 'é' in hex literal");
+  try(Declaration, BYTES("CONST a = \"000\"\u{3A}:hex;"::bytes), "2:14 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"AAA\"\u{3A}:base64;"::bytes), "2:12 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAA=\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"AA==\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"AB==\"\u{3A}:base64;"::bytes), "2:13 non-zero unused bits in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAB=\"\u{3A}:base64;"::bytes), "2:14 non-zero unused bits in base64 literal");
+  try(Declaration, BYTES("CONST a = \"A===\"\u{3A}:base64;"::bytes), "2:13 misplaced padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"====\"\u{3A}:base64;"::bytes), "2:12 misplaced padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA=A\"\u{3A}:base64;"::bytes), "2:15 character after padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAA=AAAA\"\u{3A}:base64;"::bytes), "2:16 character after padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"A A A A\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \" AAAA\"\u{3A}:base64;"::bytes), "2:12 space or line break at the edge of base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAAA \"\u{3A}:base64;"::bytes), "2:16 space or line break at the edge of base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA= =\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"A-AA\"\u{3A}:base64;"::bytes), "2:13 invalid character '-' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAAAA\"\u{3A}:base64;"::bytes), "2:16 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA\"\u{3A}:base64;"::bytes), "2:12 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"A\"\u{3A}:base64;"::bytes), "2:12 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA=\"\u{3A}:base64;"::bytes), "2:12 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"AAAé\"\u{3A}:base64;"::bytes), "2:15 invalid character 'é' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA*\"\u{3A}:base64;"::bytes), "2:14 invalid character '*' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAAA====\"\u{3A}:base64;"::bytes), "2:16 misplaced padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA===\"\u{3A}:base64;"::bytes), "2:16 character after padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"A=AA\"\u{3A}:base64;"::bytes), "2:13 misplaced padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"=AAA\"\u{3A}:base64;"::bytes), "2:12 misplaced padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00 11\n  22\n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00 1\n  1\n  \"\"\"\u{3A}:hex;"::bytes), "3:6 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n   00\n  \"\"\"\u{3A}:hex;"::bytes), "3:3 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00 \n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\n\n  \"\"\"\u{3A}:hex;"::bytes), "3:5 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n\n  00\n  \"\"\"\u{3A}:hex;"::bytes), "3:1 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00 1g\n  \"\"\"\u{3A}:hex;"::bytes), "3:7 invalid character 'g' in hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  AA\n  AA\n  \"\"\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  AAA\n  \"\"\"\u{3A}:base64;"::bytes), "3:3 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\n 11\n  \"\"\"\u{3A}:hex;"::bytes), "4:1 invalid text block indentation");
+  try(Declaration, BYTES("CONST a = \"00\\\"\u{3A}:hex;"::bytes), "2:11 line break in string literal");
+  try(Declaration, BYTES("CONST a = \"00\\\"\"\u{3A}:hex;"::bytes), "2:14 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"0\\\"00\"\u{3A}:hex;"::bytes), "2:13 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\\\\\n  \"\"\"\u{3A}:hex;"::bytes), "3:5 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"00\"\u{3A}:hex\u{3A}:hex;"::bytes), "2:20 expected ;, found \"\u{3A}:\"");
+  try(Declaration, BYTES("CONST a = \"00\" \u{3A}:hex;"::bytes), "2:16 tag must touch the literal");
+  try(Declaration, BYTES("CONST a = \"00\"\u{3A}: hex;"::bytes), "2:18 space after \u{3A}:");
+  try(Declaration, BYTES("CONST a = \"\"\"00\"\"\"\u{3A}:hex;"::bytes), "2:11 text block must start on a new line");
+  try(Declaration, BYTES("CONST a = \"0\n0\"\u{3A}:hex;"::bytes), "2:11 line break in string literal");
+  try(Declaration, BYTES("CONST a = \"00\n\"\u{3A}:raw;"::bytes), "2:11 line break in string literal");
+  try(Declaration, BYTES("CONST a = \"00\"\u{3A}:hexa;"::bytes), "2:17 unknown literal tag \u{3A}:hexa");
+  try(Declaration, BYTES("CONST a = \"A \"\u{3A}:base64;"::bytes), "2:13 space or line break at the edge of base64 literal");
+  try(Declaration, BYTES("CONST a = \"A g*\"\u{3A}:base64;"::bytes), "2:15 invalid character '*' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"A*A \"\u{3A}:base64;"::bytes), "2:13 invalid character '*' in base64 literal");
+  try(Declaration, BYTES("CONST a = \" *\"\u{3A}:base64;"::bytes), "2:12 space or line break at the edge of base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA= *\"\u{3A}:base64;"::bytes), "2:16 invalid character '*' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AA==\"\u{3A}:hex;"::bytes), "2:14 invalid character '=' in hex literal");
+  try(Declaration, BYTES("CONST a = \"AAA= \"\u{3A}:base64;"::bytes), "2:16 space or line break at the edge of base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAB= \"\u{3A}:base64;"::bytes), "2:14 non-zero unused bits in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAAAA*\"\u{3A}:base64;"::bytes), "2:17 invalid character '*' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"0 \"\u{3A}:hex;"::bytes), "2:12 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"00 1 \"\u{3A}:hex;"::bytes), "2:15 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"00\\n\"\u{3A}:hex;"::bytes), "2:14 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"AA\\n\"\u{3A}:base64;"::bytes), "2:14 backslash in base64 literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"00\t11\"\u{3A}:hex;"::bytes), "2:14 invalid character '\\t' in hex literal");
+  try(Declaration, BYTES("CONST a = \"00\t\"\u{3A}:hex;"::bytes), "2:14 invalid character '\\t' in hex literal");
+  try(Declaration, BYTES("CONST a = \"A\tAAA\"\u{3A}:base64;"::bytes), "2:13 invalid character '\\t' in base64 literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00 \n\n  \"\"\"\u{3A}:hex;"::bytes), "3:6 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\n  \n  \"\"\"\u{3A}:hex;"::bytes), "3:5 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00  \n    11\n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\t\n  11\n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\r\n  00\r\n  1\r\n  \"\"\"\u{3A}:hex;"::bytes), "4:3 byte with only one digit in hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  A\n  A\n  \"\"\"\u{3A}:base64;"::bytes), "3:3 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n   \n  00\n  \"\"\"\u{3A}:hex;"::bytes), "3:4 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  00\\\n  \"\"\"\u{3A}:hex;"::bytes), "3:5 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  AA=\n  =\n  \"\"\"\u{3A}:base64;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n\n  \"\"\"\u{3A}:hex;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n\n\n  \"\"\"\u{3A}:hex;"::bytes), "3:1 space or line break at the edge of hex literal");
+  try(Declaration, BYTES("CONST a = \"AAA==\"\u{3A}:base64;"::bytes), "2:16 character after padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AB=\"\u{3A}:base64;"::bytes), "2:12 incomplete group of four characters in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAA=\\\"\u{3A}:base64;"::bytes), "2:11 line break in string literal");
+  try(Declaration, BYTES("CONST a = \"AAA= =\"\u{3A}:base64;"::bytes), "2:17 character after padding in base64 literal");
+  try(Declaration, BYTES("CONST a = \"0\\u{30}\"\u{3A}:hex;"::bytes), "2:13 backslash in hex literal, which has no escapes");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  a\\\"\u{3A}:raw b\n  \"\"\"\u{3A}:raw;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  a\\\"\"\"\u{3A}:raw;"::bytes), "3:1 closing delimiter must stand alone");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  a\\\"\u{3A}:raw b\n  \"\"\";"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"a\\\"\u{3A}:raw;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"a\\\"\"\"\u{3A}:raw;"::bytes), "2:16 line break in string literal");
+  try(Declaration, BYTES("CONST a = \"a\\\\\"\u{3A}:raw;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  a\n  \\\"\"\"\u{3A}:raw;"::bytes), "4:1 closing delimiter must stand alone");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  a\n  b\\\"\u{3A}:raw\n  \"\"\"\u{3A}:utf8;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"\"\"\n  \\\"\u{3A}:raw\n  \"\"\"\u{3A}:raw;"::bytes), "");
+  try(Declaration, BYTES("CONST a = \"AAC=\"\u{3A}:base64;"::bytes), "2:14 non-zero unused bits in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AI==\"\u{3A}:base64;"::bytes), "2:13 non-zero unused bits in base64 literal");
+  try(Declaration, BYTES("CONST a = \"AAE=\"\u{3A}:base64;"::bytes), "")
+END Encoded;
+
+(* A module that the compiler accepts, with every part of the grammar. *)
+PROCEDURE Sample*(): BYTES;
+RETURN BYTES("""
+  (** Everything at once. *)
+  MODULE M;
+  IMPORT S := SYSTEM;
+  CONST
+    c = 3; (* three *)
+    d* = -c * 2 + 1; r = 1.5; t = "a\\n"::raw; u = 0FFH;
+  TYPE
+    P = POINTER TO R;
+    R* = RECORD x*, y: INTEGER; next: P END;
+    E = RECORD (R) z: ARRAY c, 2 OF REAL END;
+    Q = PROCEDURE (VAR a: INTEGER; b: ARRAY OF CHAR): BOOLEAN;
+  VAR
+    a, b: INTEGER; s: SET;
+    p: P; f: BOOLEAN; e: E;
+    v: ARRAY 9 OF INTEGER;
+
+  (** Adds. *)
+  PROCEDURE Add*(i: INTEGER; VAR j: INTEGER): INTEGER;
+  VAR k: INTEGER;
+
+    PROCEDURE Inner; BEGIN INC(k, i) END Inner;
+
+  BEGIN
+    k := j; Inner;
+    j := (i + j) * k DIV 2 MOD 7
+  RETURN ABS(j)
+  END Add;
+
+  PROCEDURE Nothing; END Nothing;
+
+  PROCEDURE Is(VAR one: R): BOOLEAN;
+  RETURN (one IS E) & (one(E).z[0, 1] > 1.0)
+  END Is;
+
+  BEGIN
+    NEW(p); DEFER FREE(p); Nothing;
+    p.x := 1; p^.y := Add(p.x, a);
+    IF f THEN a := 1 ELSIF ~f OR (a <= b) THEN a := 2 ELSE a := 3 END;
+    WHILE a > 0 DO DEC(a) ELSIF b > 0 DO DEC(b) END;
+    REPEAT INC(a) UNTIL a >= 10;
+    FOR a := 0 TO 8 BY 2 DO v[a] := a END;
+    CASE a OF 1, 2: b := 1 | c .. 5: b := 2; ELSE b := 0 END;
+    CASE "x"[0] OF "a" .. "z": f := TRUE | 30X: END;
+    s := {1, 3 .. 5} + {} - {a}; f := a IN s;
+    IF p # NIL THEN f := Is(e) END
+  END M.
+  """::bytes)
+END Sample;
+
+END Cases.

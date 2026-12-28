@@ -1,0 +1,576 @@
+(** The tokens of Oberon-07z source, one after the other. Blanks and comments
+   are tokens too, so that all tokens together are the text, byte for byte.
+   Any bytes can be read: what is wrong with a token is said in the token. *)
+MODULE Source.Tokens;
+IMPORT Strings := Text;
+
+CONST
+  (* Kinds of tokens. *)
+  (** A kind of token: behind the last one. *)
+  End* = 130;
+  (** One character that starts no token. *)
+  Bad* = 131;
+  (** The byte order mark at the start. *)
+  Mark* = 132;
+  (** Spaces, tabs and line breaks. *)
+  Blank* = 133;
+  (** In parentheses and stars. *)
+  Comment* = 134;
+  (** The same with two stars at the start: what `oberon doc` shows. *)
+  Doc* = 135;
+  (** From ! to the end of the line, without the line break. *)
+  LineComment* = 136;
+  Name* = 137;
+  Integer* = 138; Real* = 139;
+  (** A character by its number, as in 41X. *)
+  Character* = 140;
+  (** From one quote to the next. *)
+  String* = 141;
+  (** Text of several lines between triple quotes. *)
+  Block* = 142;
+  (** The :: after a literal with the name that touches it, known or not. *)
+  Tag* = 143;
+  (** The word @hint. *)
+  Hint* = 144;
+
+  (* Signs. *)
+  Plus* = 150; Minus* = 151; Times* = 152; Slash* = 153; And* = 154; Not* = 155;
+  Equal* = 156; NotEqual* = 157; Less* = 158; LessEqual* = 159; Greater* = 160; GreaterEqual* = 161;
+  Becomes* = 162; Colon* = 163; Semicolon* = 164; Comma* = 165; Period* = 166; UpTo* = 167; Bar* = 168; Arrow* = 169;
+  LeftParenthesis* = 170; RightParenthesis* = 171; LeftBracket* = 172; RightBracket* = 173; LeftBrace* = 174; RightBrace* = 175;
+
+  (* Reserved words, in the order of the alphabet. *)
+  Array* = 180; Begin* = 181; By* = 182; Case* = 183; Const* = 184; Defer* = 185; Div* = 186; Do* = 187; Else* = 188; Elsif* = 189;
+  EndWord* = 190; Extern* = 191; False* = 192; For* = 193; If* = 194; Import* = 195; In* = 196; Is* = 197; Mod* = 198; Module* = 199;
+  Nil* = 200; Of* = 201; Or* = 202; Pointer* = 203; Procedure* = 204; Record* = 205; Repeat* = 206; Return* = 207; Then* = 208;
+  To* = 209; True* = 210; Type* = 211; Until* = 212; Var* = 213; While* = 214;
+  (** The largest kind. *)
+  LastKind* = While;
+
+  (* What can be wrong with a token. *)
+  (** Nothing is wrong. *)
+  Ok* = 0;
+  (** What is wrong with a token, as all numbers from here on. Describe has a sentence for each. *)
+  BadCharacter* = 301;
+  BadUTF8* = 302; ZeroByte* = 303;
+  (** A ! that starts no comment. *)
+  LoneMark* = 304;
+  (** No end before the end of the text. *)
+  OpenComment* = 305;
+  (** A line break in a string. *)
+  BrokenString* = 306;
+  (** The end of the text in a string. *)
+  OpenString* = 307;
+  (** Text behind the triple quotes at the start, on their line. *)
+  BlockStart* = 308;
+  (** Text in front of the triple quotes at the end, on their line. *)
+  BlockEnd* = 309;
+  (** Triple quotes within a raw block. *)
+  BlockQuotes* = 310;
+  (** A line that does not start like the last one. *)
+  BlockIndent* = 311;
+  BadEscape* = 312;
+  (** No character has that number. *)
+  BadScalar* = 313;
+  (** A zero character in a ::cstr literal. *)
+  ZeroInC* = 314;
+  NoFraction* = 315; NoExponent* = 316; NoSuffix* = 317; IntegerRange* = 318; RealRange* = 319;
+
+  None = -1;                                   (* The byte behind the last one. *)
+
+TYPE
+  (** A line and a column, both from 1. Columns are counted in characters. *)
+  Position* = RECORD line*, column*: INTEGER END;
+
+  (** One token: its kind, its bytes, and the place where it starts. error is Ok or the first thing that is wrong with it, errorAt and
+      errorPlace tell where. If nothing is wrong they are -1. *)
+  Token* = RECORD
+    kind*: INTEGER;
+    start*, count*: INTEGER;
+    place*: Position;
+    error*: INTEGER;
+    errorAt*: INTEGER; errorPlace*: Position
+  END;
+
+  (** Reads a text from its start to its end: Open, then Next until it is FALSE. *)
+  Scanner* = RECORD
+    text: BYTES; size: INTEGER;
+    at, line, column: INTEGER                  (* Where the next token starts. *)
+  END;
+
+VAR
+  spellings: ARRAY LastKind + 1 OF STRING;
+  words: ARRAY LastKind + 1 OF INTEGER;        (* The letters of each reserved word as one number. *)
+
+(* ---- Bytes and characters ---- *)
+
+PROCEDURE ByteAt(VAR s: Scanner; at: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN b := None; IF at < s.size THEN b := s.text[at] END
+RETURN b
+END ByteAt;
+
+PROCEDURE IsDigit(b: INTEGER): BOOLEAN;
+RETURN (b >= 48) & (b <= 57)
+END IsDigit;
+
+PROCEDURE IsLetter(b: INTEGER): BOOLEAN;
+RETURN (b >= 97) & (b <= 122) OR (b >= 65) & (b <= 90)
+END IsLetter;
+
+PROCEDURE IsHex(b: INTEGER): BOOLEAN;
+RETURN (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 70)
+END IsHex;
+
+PROCEDURE IsBreak(b: INTEGER): BOOLEAN;
+RETURN (b = 10) OR (b = 13)
+END IsBreak;
+
+(* The bytes of the character that starts at a place, or 0 if it is not UTF-8. *)
+PROCEDURE Width(VAR s: Scanner; at: INTEGER): INTEGER;
+VAR first, second, low, high, width, i: INTEGER;
+BEGIN
+  first := ByteAt(s, at); low := 128; high := 191; width := 0;
+  IF first < 128 THEN width := 1   (* LIMITS.md#bytes-of-a-character *)
+  ELSIF (first >= 0C2H) & (first <= 0DFH) THEN width := 2   (* LIMITS.md#bytes-of-a-character *)
+  ELSIF (first >= 0E0H) & (first <= 0EFH) THEN
+    width := 3; IF first = 0E0H THEN low := 0A0H ELSIF first = 0EDH THEN high := 09FH END   (* LIMITS.md#bytes-of-a-character *)
+  ELSIF (first >= 0F0H) & (first <= 0F4H) THEN
+    width := 4; IF first = 0F0H THEN low := 090H ELSIF first = 0F4H THEN high := 08FH END   (* LIMITS.md#bytes-of-a-character *)
+  END;
+  IF width > 1 THEN
+    second := ByteAt(s, at + 1);
+    IF (second < low) OR (second > high) THEN width := 0
+    ELSE
+      i := 2;
+      WHILE (i < width) & (ByteAt(s, at + i) DIV 64 = 2) DO INC(i) END;
+      IF i < width THEN width := 0 END
+    END
+  END
+RETURN width
+END Width;
+
+(* Report the first thing that is wrong, or one that matters more. *)
+PROCEDURE Blame(VAR t: Token; error, at: INTEGER);
+BEGIN t.error := error; t.errorAt := at
+END Blame;
+
+(* ---- Names ---- *)
+
+PROCEDURE EndOfName(VAR s: Scanner; at: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN
+  b := ByteAt(s, at);
+  WHILE IsLetter(b) OR IsDigit(b) DO INC(at); b := ByteAt(s, at) END
+RETURN at
+END EndOfName;
+
+(* Is this word at that place, and does the name end with it? *)
+PROCEDURE HasWord(VAR s: Scanner; at: INTEGER; word: ARRAY OF BYTE): BOOLEAN;
+VAR i, b: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(word)) & (ByteAt(s, at + i) = word[i]) DO INC(i) END;
+  b := ByteAt(s, at + i)
+RETURN (i = LEN(word)) & ~IsLetter(b) & ~IsDigit(b)
+END HasWord;
+
+(* The letters of a reserved word have five bits each. No word has more than nine. *)
+PROCEDURE ReadName(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, b, code, kind: INTEGER;
+BEGIN
+  at := t.start; code := 0; b := ByteAt(s, at);
+  WHILE (b >= 65) & (b <= 90) & (at - t.start < 9) DO code := 32 * code + b - 64; INC(at); b := ByteAt(s, at) END;   (* LIMITS.md#longest-word *)
+  t.kind := Name;
+  IF IsLetter(b) OR IsDigit(b) THEN at := EndOfName(s, at)
+  ELSE
+    kind := Array; WHILE (kind <= LastKind) & (words[kind] # code) DO INC(kind) END;
+    IF kind <= LastKind THEN t.kind := kind END
+  END
+RETURN at
+END ReadName;
+
+(* ---- Numbers ---- *)
+
+PROCEDURE HexValue(b: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF b >= 97 THEN value := b - 87 ELSIF b >= 65 THEN value := b - 55 ELSE value := b - 48 END
+RETURN value
+END HexValue;
+
+(* The value of digits, or None if it is over a limit. *)
+PROCEDURE ValueOf(VAR s: Scanner; from, to, base, limit: INTEGER): INTEGER;
+VAR value, digit: INTEGER;
+BEGIN
+  value := 0;
+  WHILE from < to DO
+    digit := HexValue(s.text[from]);
+    IF value > (limit - digit) DIV base THEN value := None; from := to ELSE value := base * value + digit; INC(from) END
+  END
+RETURN value
+END ValueOf;
+
+PROCEDURE IsScalar(value: INTEGER): BOOLEAN;
+RETURN (value >= 0) & (value <= 10FFFFH) & ((value < 0D800H) OR (value > 0DFFFH))   (* LIMITS.md#numbers-of-the-language *)
+END IsScalar;
+
+(* Only a number with many digits or a long exponent can be too large: 200 digits and E99 are below 1E300. *)
+PROCEDURE IsTooLarge(VAR s: Scanner; from, point, exponent, to: INTEGER): BOOLEAN;
+VAR text: STRING; block: ARRAY 256 OF CHAR; value: REAL; i, used, at: INTEGER; large: BOOLEAN;   (* LIMITS.md#blocks *)
+BEGIN
+  large := FALSE;
+  IF (point - from > 200) OR (to - exponent > 3) THEN   (* LIMITS.md#digits-that-fit *)
+    used := 0;
+    FOR i := from TO to - 1 DO
+      block[used] := CHR(s.text[i]); INC(used);
+      IF used = LEN(block) - 1 THEN block[used] := 0X; text := text + STR(block); used := 0 END
+    END;
+    block[used] := 0X; text := text + STR(block);
+    large := Strings.ParseReal(text, value, at) # 0
+  END
+RETURN large
+END IsTooLarge;
+
+PROCEDURE ReadNumber(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, point, exponent, b, value: INTEGER; hex: BOOLEAN;
+BEGIN
+  at := t.start; b := ByteAt(s, at); hex := FALSE; t.kind := Integer;
+  WHILE IsHex(b) DO hex := hex OR (b >= 65); INC(at); b := ByteAt(s, at) END;   (* LIMITS.md#numbers-of-the-language *)
+  IF b = 72 THEN
+    IF ValueOf(s, t.start, at, 16, 7FFFFFFFFFFFFFFFH) = None THEN Blame(t, IntegerRange, t.start) END;   (* LIMITS.md#numbers-of-the-language *)
+    INC(at)
+  ELSIF b = 88 THEN
+    t.kind := Character; value := ValueOf(s, t.start, at, 16, 10FFFFH);   (* LIMITS.md#numbers-of-the-language *)
+    IF ~IsScalar(value) THEN Blame(t, BadScalar, t.start) END;
+    INC(at)
+  ELSIF hex THEN Blame(t, NoSuffix, t.start)
+  ELSIF (b = 46) & (ByteAt(s, at + 1) # 46) THEN
+    t.kind := Real; point := at; INC(at);
+    IF ~IsDigit(ByteAt(s, at)) THEN Blame(t, NoFraction, t.start)
+    ELSE
+      WHILE IsDigit(ByteAt(s, at)) DO INC(at) END;
+      exponent := at;
+      IF ByteAt(s, at) = 69 THEN
+        INC(at); b := ByteAt(s, at); IF (b = 43) OR (b = 45) THEN INC(at) END;
+        IF ~IsDigit(ByteAt(s, at)) THEN Blame(t, NoExponent, t.start) END;
+        WHILE IsDigit(ByteAt(s, at)) DO INC(at) END
+      END;
+      IF (t.error = Ok) & IsTooLarge(s, t.start, point, exponent, at) THEN Blame(t, RealRange, t.start) END
+    END
+  ELSIF ValueOf(s, t.start, at, 10, 7FFFFFFFFFFFFFFFH) = None THEN Blame(t, IntegerRange, t.start)   (* LIMITS.md#numbers-of-the-language *)
+  END
+RETURN at
+END ReadNumber;
+
+(* ---- Comments ---- *)
+
+PROCEDURE ReadComment(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, depth, b: INTEGER;
+BEGIN
+  at := t.start + 2; depth := 1; t.kind := Comment; b := ByteAt(s, at);
+  IF b = 42 THEN t.kind := Doc END;
+  WHILE (depth > 0) & (b # None) DO
+    INC(at);
+    IF (b = 42) & (ByteAt(s, at) = 41) THEN DEC(depth); INC(at)
+    ELSIF (b = 40) & (ByteAt(s, at) = 42) THEN INC(depth); INC(at) END;
+    b := ByteAt(s, at)
+  END;
+  IF depth > 0 THEN Blame(t, OpenComment, t.start) END
+RETURN at
+END ReadComment;
+
+PROCEDURE ReadLineComment(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, b: INTEGER;
+BEGIN
+  at := t.start + 1; b := ByteAt(s, at);
+  IF (b = 32) OR (b = 9) OR IsBreak(b) OR (b = None) THEN
+    t.kind := LineComment; WHILE (b # None) & ~IsBreak(b) DO INC(at); b := ByteAt(s, at) END
+  ELSE t.kind := Bad; Blame(t, LoneMark, t.start) END
+RETURN at
+END ReadLineComment;
+
+(* ---- Quoted literals ---- *)
+
+(* A tag decides what a backslash is, and it stands behind the literal: a quote
+   after a backslash ends the literal only if ::raw follows it. *)
+PROCEDURE IsRaw(VAR s: Scanner; at: INTEGER): BOOLEAN;
+RETURN HasWord(s, at, "::raw"::bytes)
+END IsRaw;
+
+(* Backslashes count as escapes with these tags and without one. An unknown tag has its own rules. *)
+PROCEDURE HasEscapes(VAR s: Scanner; at: INTEGER): BOOLEAN;
+RETURN (ByteAt(s, at) # 58) OR (ByteAt(s, at + 1) # 58) OR ~IsLetter(ByteAt(s, at + 2)) OR HasWord(s, at, "::utf8"::bytes)
+  OR HasWord(s, at, "::bytes"::bytes) OR HasWord(s, at, "::cstr"::bytes)
+END HasEscapes;
+
+(* Check the escapes from one place to another. *)
+PROCEDURE CheckEscapes(VAR s: Scanner; VAR t: Token; from, to: INTEGER; inC: BOOLEAN);
+VAR at, b, digits: INTEGER;
+BEGIN
+  WHILE (from < to) & (t.error = Ok) DO
+    b := s.text[from]; at := from; INC(from);
+    IF b = 92 THEN
+      b := ByteAt(s, from); INC(from);
+      IF b = ORD("0") THEN IF inC THEN Blame(t, ZeroInC, at) END
+      ELSIF b = ORD("u") THEN
+        IF ByteAt(s, from) = ORD("{") THEN INC(from) ELSE Blame(t, BadEscape, at) END;
+        digits := from; b := ByteAt(s, from);
+        WHILE IsHex(b) OR (b >= 97) & (b <= 102) DO INC(from); b := ByteAt(s, from) END;
+        IF (b # ORD("}")) OR (from = digits) OR (from - digits > 6) THEN Blame(t, BadEscape, at)   (* LIMITS.md#numbers-of-the-language *)
+        ELSIF t.error = Ok THEN
+          b := ValueOf(s, digits, from, 16, 0FFFFFFH); INC(from);   (* LIMITS.md#numbers-of-the-language *)
+          IF ~IsScalar(b) THEN Blame(t, BadScalar, at) ELSIF inC & (b = 0) THEN Blame(t, ZeroInC, at) END
+        END
+      ELSIF (b # ORD("n")) & (b # ORD("r")) & (b # ORD("t")) & (b # 92) & (b # 34) & (b # 39) THEN Blame(t, BadEscape, at)
+      END
+    END
+  END
+END CheckEscapes;
+
+PROCEDURE ReadString(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, b: INTEGER; open: BOOLEAN;
+BEGIN
+  t.kind := String; at := t.start + 1; open := TRUE;
+  WHILE open DO
+    b := ByteAt(s, at);
+    IF b = None THEN open := FALSE; Blame(t, OpenString, t.start)
+    ELSIF IsBreak(b) THEN open := FALSE; Blame(t, BrokenString, t.start)
+    ELSIF b = 34 THEN open := FALSE; INC(at)
+    ELSIF b = 92 THEN
+      INC(at); b := ByteAt(s, at);
+      IF (b = 34) & IsRaw(s, at + 1) THEN open := FALSE; INC(at)
+      ELSIF (b # None) & ~IsBreak(b) THEN INC(at) END
+    ELSE INC(at)
+    END
+  END;
+  IF (t.error = Ok) & HasEscapes(s, at) THEN CheckEscapes(s, t, t.start + 1, at - 1, HasWord(s, at, "::cstr"::bytes)) END
+RETURN at
+END ReadString;
+
+PROCEDURE HasQuotes(VAR s: Scanner; at: INTEGER): BOOLEAN;
+RETURN (ByteAt(s, at) = 34) & (ByteAt(s, at + 1) = 34) & (ByteAt(s, at + 2) = 34)
+END HasQuotes;
+
+(* The first line that has text and does not start with the blanks before the closing quotes, or None. *)
+PROCEDURE OddLine(VAR s: Scanner; from, last, close: INTEGER): INTEGER;
+VAR line, i, odd: INTEGER;
+BEGIN
+  odd := None;
+  WHILE (from < last) & (odd = None) DO
+    line := from; i := 0;
+    WHILE (i < close - last) & (s.text[line + i] = s.text[last + i]) DO INC(i) END;
+    IF i < close - last THEN
+      WHILE (s.text[from] = 32) OR (s.text[from] = 9) DO INC(from) END;
+      IF ~IsBreak(s.text[from]) THEN odd := line END
+    END;
+    WHILE ~IsBreak(s.text[from]) DO INC(from) END;
+    IF (s.text[from] = 13) & (s.text[from + 1] = 10) THEN INC(from) END;
+    INC(from)
+  END
+RETURN odd
+END OddLine;
+
+(* The layout of a block that ends with quotes at close. *)
+PROCEDURE CheckBlock(VAR s: Scanner; VAR t: Token; close, quotes: INTEGER);
+VAR first, last, i: INTEGER;
+BEGIN
+  first := t.start + 3; last := close;
+  WHILE (last > first) & ~IsBreak(s.text[last - 1]) DO DEC(last) END;
+  i := last; WHILE (s.text[i] = 32) OR (s.text[i] = 9) DO INC(i) END;
+  IF ~IsBreak(s.text[first]) THEN Blame(t, BlockStart, t.start)
+  ELSIF i < close THEN Blame(t, BlockEnd, last)
+  ELSIF (quotes # None) & IsRaw(s, close + 3) THEN Blame(t, BlockQuotes, quotes)
+  ELSE
+    INC(first); IF (s.text[first - 1] = 13) & (s.text[first] = 10) THEN INC(first) END;
+    i := OddLine(s, first, last, close);
+    IF i # None THEN Blame(t, BlockIndent, i)
+    ELSIF HasEscapes(s, close + 3) THEN CheckEscapes(s, t, first, last, HasWord(s, close + 3, "::cstr"::bytes)) END
+  END
+END CheckBlock;
+
+PROCEDURE ReadBlock(VAR s: Scanner; VAR t: Token): INTEGER;
+VAR at, b, quotes: INTEGER; open: BOOLEAN;
+BEGIN
+  t.kind := Block; at := t.start + 3; open := TRUE; quotes := None;
+  WHILE open DO
+    b := ByteAt(s, at);
+    IF b = None THEN open := FALSE; Blame(t, OpenString, t.start)
+    ELSIF HasQuotes(s, at) THEN open := FALSE
+    ELSIF b # 92 THEN INC(at)
+    ELSE
+      INC(at);
+      IF HasQuotes(s, at) THEN
+        IF IsRaw(s, at + 3) THEN open := FALSE ELSE IF quotes = None THEN quotes := at END; INC(at) END
+      ELSIF ByteAt(s, at) # None THEN INC(at) END
+    END
+  END;
+  IF t.error = Ok THEN CheckBlock(s, t, at, quotes); INC(at, 3)
+  ELSIF ~IsBreak(ByteAt(s, t.start + 3)) THEN
+    (* Neither its start nor its end: most likely it was to be a string of one line. *)
+    Blame(t, BlockStart, t.start); at := t.start + 3; b := ByteAt(s, at);
+    WHILE (b # None) & ~IsBreak(b) DO INC(at); b := ByteAt(s, at) END
+  END
+RETURN at
+END ReadBlock;
+
+(* ---- Signs ---- *)
+
+PROCEDURE ReadSign(VAR s: Scanner; VAR t: Token; b: INTEGER): INTEGER;
+VAR next, count: INTEGER;
+BEGIN
+  next := ByteAt(s, t.start + 1); count := 1;
+  CASE b OF
+    34: t.kind := String
+  | 35: t.kind := NotEqual
+  | 38: t.kind := And
+  | 40: t.kind := LeftParenthesis
+  | 41: t.kind := RightParenthesis
+  | 42: t.kind := Times
+  | 43: t.kind := Plus
+  | 44: t.kind := Comma
+  | 45: t.kind := Minus
+  | 46: IF next = 46 THEN t.kind := UpTo; count := 2 ELSE t.kind := Period END
+  | 47: t.kind := Slash
+  | 58:
+    IF next = 61 THEN t.kind := Becomes; count := 2
+    ELSIF next = 58 THEN
+      t.kind := Tag; count := 2; IF IsLetter(ByteAt(s, t.start + 2)) THEN count := EndOfName(s, t.start + 2) - t.start END
+    ELSE t.kind := Colon END
+  | 59: t.kind := Semicolon
+  | 60: IF next = 61 THEN t.kind := LessEqual; count := 2 ELSE t.kind := Less END
+  | 61: t.kind := Equal
+  | 62: IF next = 61 THEN t.kind := GreaterEqual; count := 2 ELSE t.kind := Greater END
+  | 91: t.kind := LeftBracket
+  | 93: t.kind := RightBracket
+  | 94: t.kind := Arrow
+  | 123: t.kind := LeftBrace
+  | 124: t.kind := Bar
+  | 125: t.kind := RightBrace
+  | 126: t.kind := Not
+  ELSE
+    t.kind := Bad; count := Width(s, t.start);
+    IF count = 0 THEN count := 1 ELSE Blame(t, BadCharacter, t.start) END
+  END
+RETURN t.start + count
+END ReadSign;
+
+(* ---- Tokens ---- *)
+
+(* Go over the bytes of a token: count lines and columns, note the place of its
+   error, and look for bytes that may stand nowhere. *)
+PROCEDURE Pass(VAR s: Scanner; VAR t: Token; to: INTEGER);
+VAR at, b, width, line, column, broken: INTEGER;
+BEGIN
+  at := t.start; line := s.line; column := s.column; broken := None;
+  WHILE at < to DO
+    b := s.text[at]; width := 1;
+    IF b >= 128 THEN width := Width(s, at) END;
+    IF (width = 0) OR (b = 0) THEN
+      IF broken = None THEN
+        broken := at; IF b = 0 THEN Blame(t, ZeroByte, at) ELSE Blame(t, BadUTF8, at) END;
+        t.errorPlace.line := line; t.errorPlace.column := column
+      END;
+      width := 1
+    ELSIF at = t.errorAt THEN t.errorPlace.line := line; t.errorPlace.column := column END;
+    INC(at, width);
+    IF b = 10 THEN INC(line); column := 1
+    ELSIF b = 13 THEN IF ByteAt(s, at) # 10 THEN INC(line); column := 1 END
+    ELSE INC(column) END
+  END;
+  s.at := to; s.line := line; s.column := column
+END Pass;
+
+(** Start to read a text. *)
+PROCEDURE Open*(VAR s: Scanner; text: BYTES);
+BEGIN s.text := text; s.size := LEN(text); s.at := 0; s.line := 1; s.column := 1
+END Open;
+
+(** The next token. At the end of the text the result is FALSE and the kind End. *)
+PROCEDURE Next*(VAR s: Scanner; VAR t: Token): BOOLEAN;
+VAR b, to: INTEGER;
+BEGIN
+  t.kind := End; t.start := s.at; t.place.line := s.line; t.place.column := s.column;
+  t.error := Ok; t.errorAt := None; t.errorPlace.line := None; t.errorPlace.column := None;
+  b := ByteAt(s, s.at); to := s.at;
+  IF b # None THEN
+    IF (b = 32) OR (b = 9) OR IsBreak(b) THEN
+      t.kind := Blank; REPEAT INC(to); b := ByteAt(s, to) UNTIL (b # 32) & (b # 9) & ~IsBreak(b)
+    ELSIF IsLetter(b) THEN to := ReadName(s, t)
+    ELSIF IsDigit(b) THEN to := ReadNumber(s, t)
+    ELSIF b = 33 THEN to := ReadLineComment(s, t)
+    ELSIF (b = 40) & (ByteAt(s, to + 1) = 42) THEN to := ReadComment(s, t)
+    ELSIF HasQuotes(s, to) THEN to := ReadBlock(s, t)
+    ELSIF b = 34 THEN to := ReadString(s, t)
+    ELSIF (b = 64) & HasWord(s, to, "@hint"::bytes) THEN t.kind := Hint; INC(to, 5)
+    ELSIF (to = 0) & (b = 0EFH) & (ByteAt(s, 1) = 0BBH) & (ByteAt(s, 2) = 0BFH) THEN t.kind := Mark; to := 3
+    ELSE to := ReadSign(s, t, b)
+    END;
+    Pass(s, t, to);
+    IF t.kind = Mark THEN s.column := 1 END
+  END;
+  t.count := to - t.start
+RETURN t.kind # End
+END Next;
+
+(** Is it a blank or a comment, which the language ignores? *)
+PROCEDURE IsAside*(kind: INTEGER): BOOLEAN;
+RETURN (kind >= Mark) & (kind <= LineComment)
+END IsAside;
+
+(** Is it a reserved word, such as BEGIN? *)
+PROCEDURE IsWord*(kind: INTEGER): BOOLEAN;
+RETURN (kind >= Array) & (kind <= While)
+END IsWord;
+
+(** A reserved word or a sign as it is written, and "" for every other kind. *)
+PROCEDURE Spelling*(kind: INTEGER): STRING;
+VAR result: STRING;
+BEGIN IF (kind >= 0) & (kind <= LastKind) THEN result := spellings[kind] END
+RETURN result
+END Spelling;
+
+(** What is wrong, mostly in the words of the compiler, and "" for Ok. *)
+PROCEDURE Describe*(error: INTEGER): STRING;
+VAR result: STRING;
+BEGIN
+  CASE error OF
+    Ok: result := ""
+  | BadCharacter: result := "invalid character"
+  | BadUTF8: result := "source is not UTF-8"
+  | ZeroByte: result := "raw NUL in source; write \\0 in an escaped string"
+  | LoneMark: result := "use ~ for NOT or # for not-equal"
+  | OpenComment: result := "unterminated comment"
+  | BrokenString: result := "line break in string literal"
+  | OpenString: result := "unterminated string literal"
+  | BlockStart: result := "text block must start on a new line"
+  | BlockEnd: result := "closing delimiter must stand alone"
+  | BlockQuotes: result := "triple quote inside raw text block"
+  | BlockIndent: result := "invalid text block indentation"
+  | BadEscape: result := "invalid escape in literal"
+  | BadScalar: result := "invalid Unicode scalar"
+  | ZeroInC: result := "zero inside cstr literal"
+  | NoFraction: result := "REAL requires a digit after the decimal point"
+  | NoExponent: result := "missing exponent digits"
+  | NoSuffix: result := "hexadecimal digits require an H or X suffix"
+  | IntegerRange: result := "invalid or out-of-range INTEGER literal"
+  | RealRange: result := "REAL literal overflows binary64"
+  ELSE result := "unknown error"
+  END
+RETURN result
+END Describe;
+
+PROCEDURE Fill(first: INTEGER; list: STRING);
+VAR i, code: INTEGER; word: STRING;
+BEGIN
+  code := 0;
+  FOR i := 0 TO LEN(list) - 1 DO
+    IF list[i] = " " THEN spellings[first] := word; words[first] := code; INC(first); word := ""; code := 0
+    ELSE word := word + STR(list[i]); code := (32 * code + ORD(list[i]) MOD 32) MOD 100000000000000H END
+  END
+END Fill;
+
+BEGIN
+  Fill(Hint, "@hint ");
+  Fill(Plus, "+ - * / & ~ = # < <= > >= := : ; , . .. | ^ ( ) [ ] { } ");
+  Fill(Array, "ARRAY BEGIN BY CASE CONST DEFER DIV DO ELSE ELSIF END EXTERN FALSE FOR IF IMPORT IN IS MOD MODULE ");
+  Fill(Nil, "NIL OF OR POINTER PROCEDURE RECORD REPEAT RETURN THEN TO TRUE TYPE UNTIL VAR WHILE ")
+END Source.Tokens.

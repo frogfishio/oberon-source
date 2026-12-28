@@ -1,0 +1,261 @@
+MODULE Source.Names;
+(* The tables: everything is in the heap, in lists by which it is given back. *)
+IMPORT Source, T := Source.Tokens, Managed := Bytes.Managed, Strings := Text;
+
+CONST Hashed = 9;     (* So many ways are told by the number of a word, and those behind them by its letters. *)
+
+PROCEDURE MakeStore(VAR s: Store);
+BEGIN
+  NEW(s);
+  IF s # NIL THEN INC(stores); s.number := stores; s.resolved := FALSE; s.full := FALSE; s.first := NIL; s.last := NIL; s.turn := NIL; s.at := NIL END
+END MakeStore;
+
+(* Everything but the files, in one list, so that the newest go first whatever they are: with Oberon 1.2.0 it takes a very long time
+   to free many records of one size and then many of another one, if they were made in turns. *)
+PROCEDURE Empty(s: Store);
+VAR t, t2: Thing; u: Unit;
+BEGIN
+  t := s.things; WHILE t # NIL DO t2 := t; t := t.older; FREE(t2) END; s.things := NIL;
+  u := s.first; WHILE u # NIL DO u.module := NIL; u.imports := NIL; u.nodes := NIL; u.first := NIL; u.last := NIL; u.uses := 0; u := u.next END;
+  s.words := NIL; s.prelude := NIL; s.scopes := 0; s.full := FALSE; s.resolved := FALSE; INC(stores); s.number := stores
+END Empty;
+
+PROCEDURE Release(VAR s: Store);
+VAR u, u2: Unit;
+BEGIN
+  IF s # NIL THEN Empty(s); u := s.first; WHILE u # NIL DO u2 := u; u := u.next; FREE(u2) END; FREE(s); s := NIL END
+END Release;
+
+PROCEDURE AddUnit(s: Store; file: Source.File; path: STRING): BOOLEAN;
+VAR u: Unit;
+BEGIN
+  NEW(u);
+  IF u # NIL THEN
+    u.file := file; u.path := path; u.number := s.units; INC(s.units); IF s.last = NIL THEN s.first := u ELSE s.last.next := u END; s.last := u; u.turn := s.turn; s.turn := u
+  END
+RETURN u # NIL
+END AddUnit;
+
+(* Keep a thing, so that it is given back. *)
+PROCEDURE Keep(s: Store; t: Thing);
+BEGIN IF t = NIL THEN s.full := TRUE ELSE t.older := s.things; s.things := t END
+END Keep;
+
+PROCEDURE MakePage(s: Store): Page;
+VAR p: Page;
+BEGIN NEW(p); Keep(s, p)
+RETURN p
+END MakePage;
+
+(* ---- Pages ----
+   A tree with Width ways. Each thing lies on the first page of its way that has a place for it. *)
+
+PROCEDURE Insert(s: Store; VAR root: Page; t: Thing);
+VAR p, q: Page; key, i: INTEGER; done: BOOLEAN;
+BEGIN
+  IF root = NIL THEN root := MakePage(s) END;
+  p := root; key := t.key; done := FALSE;
+  WHILE (p # NIL) & ~done DO
+    i := key MOD Width; key := key DIV Width;
+    IF p.things[i] = NIL THEN p.things[i] := t; done := TRUE
+    ELSE q := p.below[i]; IF q = NIL THEN q := MakePage(s); p.below[i] := q END; p := q END
+  END
+END Insert;
+
+PROCEDURE FindUse(u: Unit; node: INTEGER): Use;
+VAR p: Page; t: Thing; key: INTEGER; found: Use;
+BEGIN
+  p := u.nodes; key := node; found := NIL;
+  WHILE p # NIL DO
+    t := p.things[key MOD Width];
+    IF (t # NIL) & (t.key = node) & (t IS Use) THEN found := t(Use); p := NIL ELSE p := p.below[key MOD Width]; key := key DIV Width END
+  END
+RETURN found
+END FindUse;
+
+(* What a node stands for. For M.T it is T, the last node in it. *)
+PROCEDURE UseOf(u: Unit; n: Source.Node): Use;
+VAR use: Use;
+BEGIN
+  use := NIL;
+  IF Source.Kind(n) # Source.Qualified THEN use := FindUse(u, Source.Number(n)) ELSIF ~Source.IsBroken(n) THEN use := FindUse(u, Source.Number(n) - 1) END
+RETURN use
+END UseOf;
+
+PROCEDURE FindScope(u: Unit; node: INTEGER): Scope;
+VAR p: Page; t: Thing; key: INTEGER; found: Scope;
+BEGIN
+  p := u.nodes; key := node; found := NIL;
+  WHILE p # NIL DO
+    t := p.things[key MOD Width];
+    IF (t # NIL) & (t.key = node) & (t IS Scope) THEN found := t(Scope); p := NIL ELSE p := p.below[key MOD Width]; key := key DIV Width END
+  END
+RETURN found
+END FindScope;
+
+(* ---- Words ---- *)
+
+PROCEDURE KeyOf(text: BYTES; start, count: INTEGER): INTEGER;
+VAR key, i: INTEGER;
+BEGIN key := count; FOR i := start TO start + count - 1 DO key := (key * 257 + text[i] + 1) MOD 4398046511093 END
+RETURN key
+END KeyOf;
+
+PROCEDURE SameName(a: BYTES; at, count: INTEGER; b: BYTES; from, size: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; IF count = size THEN WHILE (i < count) & (a[at + i] = b[from + i]) DO INC(i) END ELSE i := -1 END
+RETURN i = count
+END SameName;
+
+(* The word with these letters. If there is none it is NIL, or a new one if make.
+
+   Many names with one key can be made on purpose. They part by their letters then, one half after the other: what lies
+   behind the end of a name is 0, which no letter is. So the way is never longer than the name. *)
+PROCEDURE FindWord(s: Store; text: BYTES; start, count: INTEGER; make: BOOLEAN): Word;
+VAR p, q: Page; key, rest, i, level, at: INTEGER; found: Word; done: BOOLEAN;
+BEGIN
+  key := KeyOf(text, start, count); found := NIL; rest := key; level := 0; done := FALSE; IF make & (s.words = NIL) THEN s.words := MakePage(s) END; p := s.words;
+  WHILE (p # NIL) & ~done DO
+    IF level < Hashed THEN i := rest MOD Width; rest := rest DIV Width
+    ELSE at := (level - Hashed) DIV 2; i := 0; IF at < count THEN i := text[start + at]; IF ODD(level - Hashed) THEN i := i DIV 16 ELSE i := i MOD 16 END END END;
+    INC(level);
+    IF p.things[i] = NIL THEN
+      done := TRUE;
+      IF make THEN
+        NEW(found); Keep(s, found);
+        IF found # NIL THEN
+          found.key := key; found.text := text; found.start := start; found.count := count; found.one := NIL; found.others := NIL; found.nearest := NIL; found.fields := NIL;
+          found.module := NIL; p.things[i] := found
+        END
+      END
+    ELSE
+      IF p.things[i].key = key THEN found := p.things[i](Word); done := SameName(found.text, found.start, found.count, text, start, count) END;
+      IF ~done THEN found := NIL; q := p.below[i]; IF make & (q = NIL) THEN q := MakePage(s); p.below[i] := q END; p := q END
+    END
+  END
+RETURN found
+END FindWord;
+
+(* The symbol that a word is in one scope, or NIL. *)
+PROCEDURE SymbolIn(w: Word; scope: Scope): Symbol;
+VAR p: Page; t: Thing; key: INTEGER; found: Symbol;
+BEGIN
+  found := NIL;
+  IF (w # NIL) & (w.one # NIL) THEN
+    IF w.one.scope = scope THEN found := w.one
+    ELSE
+      p := w.others; key := scope.number;
+      WHILE p # NIL DO
+        t := p.things[key MOD Width];
+        IF (t # NIL) & (t.key = scope.number) THEN found := t(Symbol); p := NIL ELSE p := p.below[key MOD Width]; key := key DIV Width END
+      END
+    END
+  END
+RETURN found
+END SymbolIn;
+
+(* The symbol with a name in one scope, or NIL. *)
+PROCEDURE FindSymbol(s: Store; scope: Scope; text: BYTES; start, count: INTEGER): Symbol;
+RETURN SymbolIn(FindWord(s, text, start, count, FALSE), scope)
+END FindSymbol;
+
+(* ---- What the tables hold ---- *)
+
+PROCEDURE MakeScope(s: Store; u: Unit; kind, node, last: INTEGER; outer: Scope; module: Module): Scope;
+VAR c: Scope;
+BEGIN
+  NEW(c); Keep(s, c);
+  IF c # NIL THEN
+    INC(s.scopes); c.number := s.scopes; c.kind := kind; c.unit := u; c.node := node; c.last := last; c.outer := outer; c.module := module; c.key := node;
+    c.symbols := NIL; c.base := NIL; c.extension := NIL; c.sibling := NIL; c.needs := NIL; c.enter := 0; c.leave := 0;
+    IF (u # NIL) & (node # None) THEN Insert(s, u.nodes, c) END
+  END
+RETURN c
+END MakeScope;
+
+(* The module that a path names; a new one that is not read if there is none. *)
+PROCEDURE ModuleOf(s: Store; u: Unit; path: Source.Node): Module;
+VAR m: Module; w: Word; text: BYTES; i, last, start, count: INTEGER;
+BEGIN
+  i := Source.FirstToken(path); last := Source.LastToken(path); start := 0; count := 0;
+  IF i >= 0 THEN
+    start := Source.StartOfToken(u.file, i); count := Source.StartOfToken(u.file, last + 1) - start;
+    WHILE (i <= last) & ((Source.KindOfToken(u.file, i) = T.Name) OR (Source.KindOfToken(u.file, i) = T.Period)) DO INC(i) END
+  END;
+  (* The name is in the file as it is, or there are blanks and comments in it. *)
+  IF i > last THEN text := Source.Bytes(u.file) ELSE text := Strings.Encode(Source.NameOf(path)); start := 0; count := LEN(text) END;
+  m := NIL; w := FindWord(s, text, start, count, TRUE); IF w # NIL THEN m := w.module END;
+  IF (w # NIL) & (m = NIL) THEN
+    NEW(m); Keep(s, m);
+    IF m # NIL THEN
+      m.word := w; m.read := FALSE; w.module := m;
+      m.known := SameName(text, start, count, BYTES("SYSTEM"::bytes), 0, 6) OR SameName(text, start, count, BYTES("C"::bytes), 0, 1);
+      m.scope := MakeScope(s, NIL, Block, None, 0, s.prelude, m); IF m.scope = NIL THEN s.full := TRUE END
+    END
+  END
+RETURN m
+END ModuleOf;
+
+PROCEDURE ModuleName(m: Module): STRING;
+VAR part: ARRAY 64 OF BYTE; piece: BYTES; name, more: STRING; i, used, at: INTEGER;   (* LIMITS.md#blocks *)
+BEGIN
+  name := ""; used := 0;
+  FOR i := m.word.start TO m.word.start + m.word.count - 1 DO
+    part[used] := m.word.text[i]; INC(used);
+    IF (used = LEN(part)) OR (i = m.word.start + m.word.count - 1) THEN
+      ASSERT((Managed.Freeze(part, used, piece) = Managed.Ok) & (Strings.Decode(piece, more, at) = 0)); name := name + more; used := 0
+    END
+  END
+RETURN name
+END ModuleName;
+
+(* What a word is in a scope. If the scope has it already, both are twice. *)
+PROCEDURE AddSymbol(s: Store; y: Symbol; w: Word; scope: Scope);
+VAR other: Symbol;
+BEGIN
+  other := SymbolIn(w, scope); y.word := w; y.scope := scope; y.key := scope.number; y.twice := other # NIL;
+  IF other # NIL THEN other.twice := TRUE
+  ELSE
+    y.next := scope.symbols; scope.symbols := y;
+    IF w.one = NIL THEN w.one := y ELSE Insert(s, w.others, y) END
+  END
+END AddSymbol;
+
+(* Declare the name of a token. *)
+PROCEDURE Declare(s: Store; u: Unit; scope: Scope; kind, node, token, type: INTEGER): Symbol;
+VAR y: Symbol; w: Word; n: TypeName; f: Field; start: INTEGER;
+BEGIN
+  start := Source.StartOfToken(u.file, token); w := FindWord(s, Source.Bytes(u.file), start, Source.StartOfToken(u.file, token + 1) - start, TRUE);
+  IF kind = OfType THEN NEW(n); y := n; IF n # NIL THEN n.state := Unasked END
+  ELSIF kind = OfField THEN NEW(f); y := f; IF f # NIL THEN f.back := NIL; f.jump := NIL; f.above := NIL; f.leap := NIL END
+  ELSE NEW(y) END;
+  Keep(s, y);
+  IF (y # NIL) & (w # NIL) THEN
+    y.kind := kind; y.module := scope.module; y.unit := u; y.node := node; y.type := type; y.start := start; y.exported := FALSE;
+    y.hidden := NIL; y.narrow := NIL; AddSymbol(s, y, w, scope)
+  ELSE y := NIL END
+RETURN y
+END Declare;
+
+PROCEDURE MeaningOf(y: Symbol): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  IF y = NIL THEN result := Missing ELSIF y.twice THEN result := Ambiguous ELSIF y.kind = OfLanguage THEN result := BuiltIn ELSE result := Declared END
+RETURN result
+END MeaningOf;
+
+(* Note what a name means. y may be NIL, and needs too. *)
+PROCEDURE Note(s: Store; u: Unit; node, token: INTEGER; y: Symbol; needs: Module; declares: BOOLEAN);
+VAR use: Use;
+BEGIN
+  NEW(use); Keep(s, use);
+  IF use # NIL THEN
+    use.unit := u; use.node := node; use.token := token; use.key := node; use.symbol := y; use.needs := needs; use.declares := declares;
+    IF needs = NIL THEN use.meaning := MeaningOf(y) ELSIF needs.known THEN use.meaning := BuiltIn; use.needs := NIL ELSE use.meaning := Unread END;
+    Insert(s, u.nodes, use);
+    IF u.last = NIL THEN u.first := use ELSE u.last.following := use END; u.last := use; INC(u.uses);
+    IF y # NIL THEN IF y.last = NIL THEN y.first := use ELSE y.last.next := use END; y.last := use END
+  END
+END Note;
+
+END Source.Names.

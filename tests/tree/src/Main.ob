@@ -1,0 +1,506 @@
+(* Trees, comments and mistakes of small texts, and texts that are changed at random.
+   With arguments it does something else:
+   show FILE                              prints the tree of a file
+   judge PROGRAM FOLDER SEED COUNT [FILE]  changes a module COUNT times at random and compares with PROGRAM check.
+                                          With COUNT 0 it compares the cases with mistakes
+   judge13 ...                               the same for a compiler of version 1.3 *)
+MODULE Main;
+IMPORT Source, T := Source.Tokens, Names := Source.Names, Cases, Random, Text, Time, Process, Children := Process.Children, Files := IO.Files, Console := IO.Console;
+
+VAR random: Random.State; program, folder: STRING; compared, refused, differ, failed, version: INTEGER;
+
+PROCEDURE RoleName(role: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE role OF
+    Source.Whole: s := ""
+  | Source.Naming: s := "naming:"
+  | Source.Value: s := "value:"
+  | Source.TypeOf: s := "type:"
+  | Source.Length: s := "length:"
+  | Source.Element: s := "element:"
+  | Source.Base: s := "base:"
+  | Source.Result: s := "result:"
+  | Source.Condition: s := "condition:"
+  | Source.Body: s := "body:"
+  | Source.Label: s := "label:"
+  | Source.Target: s := "target:"
+  | Source.From: s := "from:"
+  | Source.To: s := "to:"
+  | Source.By: s := "by:"
+  | Source.Left: s := "left:"
+  | Source.Right: s := "right:"
+  | Source.Convention: s := "convention:"
+  | Source.LinkName: s := "link:"
+  | Source.Closing: s := "closing:"
+  END
+RETURN s
+END RoleName;
+
+(* role:Kind<text of a leaf>(children), with ! behind the kind of a broken node. *)
+PROCEDURE Shown(n: Source.Node): STRING;
+VAR result: STRING; child: Source.Node; more: BOOLEAN;
+BEGIN
+  result := RoleName(Source.Role(n)) + Source.KindName(Source.Kind(n)); IF Source.IsBroken(n) THEN result := result + "!" END;
+  IF Source.IsVariable(n) THEN result := result + " VAR" END;
+  IF Source.Operator(n) # T.End THEN result := T.Spelling(Source.Operator(n)) + " " + result END;
+  IF Source.First(n, child) THEN
+    result := result + "(" + Shown(child); more := Source.Next(child);
+    WHILE more DO result := result + " " + Shown(child); more := Source.Next(child) END;
+    result := result + ")"
+  ELSE result := result + "<" + Source.Text(n) + ">" END
+RETURN result
+END Shown;
+
+PROCEDURE MistakesOf(f: Source.File): STRING;
+VAR result: STRING; i: INTEGER; m: Source.Mistake;
+BEGIN
+  FOR i := 0 TO Source.MistakeCount(f) - 1 DO
+    Source.GetMistake(f, i, m); IF i > 0 THEN result := result + "; " END;
+    result := result + Source.PlaceText(m.place) + " " + Source.Explain(m)
+  END
+RETURN result
+END MistakesOf;
+
+(* The groups that a number belongs to, except the results. *)
+PROCEDURE GroupOf(number: INTEGER): STRING;
+VAR s: STRING; m: Source.Mistake;
+BEGIN
+  s := ""; m.code := number;
+  IF (number = Source.None) OR (Source.KindName(number) # "") THEN s := s + "kind" END;
+  IF (number >= Source.Whole) & (number <= Source.Closing) THEN s := s + "role" END;
+  IF (number = Source.Above) OR (number = Source.After) OR (number = Source.Inside) THEN s := s + "where" END;
+  IF (number >= T.End) & (number <= T.LastKind) THEN s := s + "token" END;
+  IF (number # Source.Ok) & (Source.Explain(m) # "unknown error") THEN s := s + "mistake" END;
+  IF (number >= Names.Nothing) & (number <= Names.Ambiguous) THEN s := s + "meaning" END;
+  IF (number = Source.Version12) OR (number = Source.Version13) THEN s := s + "version" END
+RETURN s
+END GroupOf;
+
+(* No number is in two groups, so that a comparison with one of a wrong group is never true. Check sees that every number
+   that comes out is in its own group. *)
+PROCEDURE Groups;
+VAR i: INTEGER; s: STRING;
+BEGIN
+  FOR i := 0 TO 2000 DO
+    s := GroupOf(i); ASSERT((s = "") OR (s = "kind") OR (s = "role") OR (s = "where") OR (s = "token") OR (s = "mistake") OR (s = "meaning") OR (s = "version"))
+  END
+END Groups;
+
+(* What must hold for the tree of any text. *)
+PROCEDURE Check(text: BYTES; f: Source.File; status: INTEGER);
+VAR w: Source.Walker; n, up, child, root, same: Source.Node; last, i, where: INTEGER; place: Source.Position; more: BOOLEAN; t, u: T.Token; s: T.Scanner; m: Source.Mistake;
+BEGIN
+  ASSERT((status = Source.Ok) & (Source.MistakeCount(f) = 0) OR (status = Source.Syntax) & (Source.MistakeCount(f) > 0));
+  ASSERT(Source.Bytes(f) = text);
+  Source.Root(f, root); ASSERT((Source.Kind(root) = Source.Module) & ~Source.Parent(root, up)); Source.Walk(root, w);
+  WHILE Source.Step(w, n) DO
+    ASSERT((GroupOf(Source.Kind(n)) = "kind") & (GroupOf(Source.Role(n)) = "role") & (GroupOf(Source.Operator(n)) = "token")); last := Source.FirstToken(n) - 1; more := Source.First(n, child);
+    WHILE more DO
+      ASSERT(Source.Parent(child, up) & (Source.FirstToken(up) = Source.FirstToken(n)) & (Source.Kind(up) = Source.Kind(n)));
+      ASSERT((Source.FirstToken(child) > last) & (Source.LastToken(child) >= Source.FirstToken(child)));
+      last := Source.LastToken(child); more := Source.Next(child)
+    END;
+    ASSERT(last <= Source.LastToken(n)); ASSERT(Source.NameOf(n) = Source.NameOf(n))
+  END;
+  T.Open(s, text);
+  FOR i := 0 TO Source.TokenCount(f) - 1 DO
+    Source.GetToken(f, i, t);
+    ASSERT(T.Next(s, u) & (t.kind = u.kind) & (t.start = u.start) & (t.count = u.count) & (t.place.line = u.place.line) & (t.place.column = u.place.column));
+    ASSERT(GroupOf(t.kind) = "token"); more := Source.NodeAt(f, t.start, n);
+    IF t.kind # T.Mark THEN ASSERT((Source.ByteAt(f, t.place) = t.start) & (Source.NodeAtPlace(f, t.place, same) = more) & (Source.Number(same) = Source.Number(n))) END;
+    IF more THEN
+      ASSERT((Source.FirstToken(n) <= i) & (i <= Source.LastToken(n))); more := Source.First(n, child);
+      WHILE more DO ASSERT((i < Source.FirstToken(child)) OR (i > Source.LastToken(child))); more := Source.Next(child) END
+    ELSE ASSERT((i < Source.FirstToken(root)) OR (i > Source.LastToken(root))) END;
+    IF (t.kind = T.Comment) OR (t.kind = T.Doc) OR (t.kind = T.LineComment) THEN ASSERT(Source.Owner(f, t.start, n, where) & (GroupOf(where) = "where")) END
+  END;
+  FOR i := 0 TO Source.MistakeCount(f) - 1 DO
+    Source.GetMistake(f, i, m); ASSERT((GroupOf(m.code) = "mistake") & (m.start >= 0) & (m.start + m.count <= LEN(text)) & (Source.Explain(m) # ""));
+    Source.Place(f, m.start, place); ASSERT((place.line = m.place.line) & (place.column = m.place.column))
+  END
+END Check;
+
+PROCEDURE Fail(text: BYTES; wanted, found: STRING);
+VAR shown: STRING; at: INTEGER;
+BEGIN
+  INC(failed); IF Text.Decode(text, shown, at) # 0 THEN shown := "(no UTF-8)" END;
+  ASSERT(Console.PrintLine(shown + "\n    wanted: " + wanted + "\n    found:  " + found) = 0)
+END Fail;
+
+(* The child of the module, or the statement or expression, that a case is about. *)
+PROCEDURE TryTree(where: INTEGER; text: BYTES; wanted: STRING);
+VAR f: Source.File; n, child: Source.Node; status: INTEGER; found: STRING; more: BOOLEAN;
+BEGIN
+  status := Cases.Parse(where, text, f); Check(Source.Bytes(f), f, status); Source.Root(f, n);
+  IF where = Cases.Whole THEN found := Shown(n)
+  ELSE
+    IF where = Cases.Declaration THEN more := Source.First(n, child) & Source.Next(child)
+    ELSE more := Source.Child(n, Source.Body, child) & Source.First(child, child) END;
+    IF where = Cases.Expression THEN more := Source.First(child, child) & Source.Next(child) END;
+    WHILE more & (Source.Role(child) # Source.Closing) DO
+      IF found # "" THEN found := found + " " END; found := found + Shown(child); more := Source.Next(child)
+    END
+  END;
+  IF status # Source.Ok THEN found := found + " " + MistakesOf(f) END;
+  IF found # wanted THEN Fail(text, wanted, found) END
+END TryTree;
+
+PROCEDURE TryMistakes(where: INTEGER; text: BYTES; wanted: STRING);
+VAR f: Source.File; status: INTEGER;
+BEGIN
+  status := Cases.Parse(where, text, f); Check(Source.Bytes(f), f, status);
+  IF MistakesOf(f) # wanted THEN Fail(Source.Bytes(f), wanted, MistakesOf(f)) END
+END TryMistakes;
+
+(* Only the first mistake, because the compiler tells no more. *)
+PROCEDURE TryEncoded(where: INTEGER; text: BYTES; wanted: STRING);
+VAR f: Source.File; status: INTEGER; limits: Source.Limits; found, rest: STRING;
+BEGIN
+  text := Cases.Wrapped(where, text); Source.Defaults(limits); limits.version := Source.Version13;
+  status := Source.ParseWithin(text, limits, f); Check(text, f, status);
+  IF ~Text.Cut(MistakesOf(f), "; ", found, rest) THEN found := MistakesOf(f) END;
+  IF found # wanted THEN Fail(text, wanted, found) END
+END TryEncoded;
+
+(* Each comment with the kind, the name and the place of its owner. *)
+PROCEDURE TryComments(where: INTEGER; text: BYTES; wanted: STRING);
+VAR f: Source.File; status, i, place, seen: INTEGER; t: T.Token; n, child: Source.Node; found, name: STRING; c, all: Source.Comments; one: Source.Comment;
+BEGIN
+  status := Cases.Parse(where, text, f); Check(Source.Bytes(f), f, status); Source.Root(f, n); Source.OpenComments(all, n, Source.Every);
+  FOR i := 0 TO Source.TokenCount(f) - 1 DO
+    Source.GetToken(f, i, t);
+    IF (t.kind = T.Comment) OR (t.kind = T.Doc) OR (t.kind = T.LineComment) THEN
+      ASSERT(Source.Owner(f, t.start, n, place)); IF found # "" THEN found := found + "; " END;
+      IF place = Source.Above THEN found := found + "above " ELSIF place = Source.After THEN found := found + "after " ELSE found := found + "inside " END;
+      found := found + Source.KindName(Source.Kind(n)); name := Source.NameOf(n);
+      IF (name = "") & Source.First(n, child) THEN name := Source.NameOf(child) END;
+      IF name # "" THEN found := found + " " + name END;
+      Source.OpenComments(c, n, place); seen := 0; WHILE Source.NextComment(c, one) DO IF one.start = t.start THEN INC(seen) END END;
+      ASSERT(seen = 1);
+      ASSERT(Source.NextComment(all, one) & (one.start = t.start) & (one.count = t.count) & (one.owner = Source.Number(n)) & (one.where = place))
+    END
+  END;
+  ASSERT(~Source.NextComment(all, one));
+  IF found # wanted THEN Fail(text, wanted, found) END
+END TryComments;
+
+(* ---- Changes at random ---- *)
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(random, n, value)) RETURN value
+END Below;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR block: ARRAY 256 OF BYTE; result: BYTES; i, n: INTEGER;
+BEGIN
+  WHILE count > 0 DO
+    n := count; IF n > LEN(block) THEN n := LEN(block) END;
+    FOR i := 0 TO n - 1 DO block[i] := data[start + i] END;
+    IF n = LEN(block) THEN result := result + BYTES(block)
+    ELSE FOR i := 0 TO n - 1 DO result := result + Cases.Byte(block[i]) END END;
+    INC(start, n); DEC(count, n)
+  END
+RETURN result
+END Part;
+
+(* A module with one of its tokens gone, doubled, replaced by another one of it, or exchanged with the next. *)
+PROCEDURE Changed(f: Source.File): BYTES;
+VAR a, b, what: INTEGER; s, t: T.Token; text, one, two, before: BYTES;
+BEGIN
+  text := Source.Bytes(f);
+  REPEAT a := Below(Source.TokenCount(f)); Source.GetToken(f, a, s) UNTIL ~T.IsAside(s.kind);
+  REPEAT b := Below(Source.TokenCount(f)); Source.GetToken(f, b, t) UNTIL ~T.IsAside(t.kind);
+  what := Below(4); before := Part(text, 0, s.start); one := Part(text, s.start, s.count); two := Part(text, t.start, t.count);
+  IF what = 0 THEN one := BYTES(" "::bytes) ELSIF what = 1 THEN one := one + BYTES(" "::bytes) + one ELSIF what = 2 THEN one := two
+  ELSE one := two + BYTES(" "::bytes) + one END
+RETURN before + BYTES(" "::bytes) + one + BYTES(" "::bytes) + Part(text, s.start + s.count, LEN(text) - s.start - s.count)
+END Changed;
+
+PROCEDURE Noise;
+VAR f, g: Source.File; text: BYTES; i, k, status: INTEGER;
+BEGIN
+  text := Cases.Sample(); ASSERT(Source.Parse(text, f) = Source.Ok); Random.Seed(random, 5);
+  FOR i := 0 TO LEN(text) DO status := Source.Parse(Part(text, 0, i), g); Check(Part(text, 0, i), g, status) END;
+  FOR i := 1 TO 400 DO
+    g := f; FOR k := 0 TO Below(4) DO text := Changed(g); status := Source.Parse(text, g); Check(text, g, status) END
+  END
+END Noise;
+
+(* ---- The compiler ---- *)
+
+PROCEDURE Slice(s: STRING; start, count: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, count, part)) RETURN part
+END Slice;
+
+(* What the compiler says about a module, from its line number on: "" if it accepts it. *)
+PROCEDURE Answer(text: BYTES): STRING;
+VAR child: Children.Child; outcome: Children.Outcome; args: ARRAY 2 OF STRING; report: Files.Report; answer: STRING; at, end: INTEGER;
+BEGIN
+  ASSERT(Files.Replace(folder + "/src/M.ob", text, report) = 0);
+  args[0] := "-c"; args[1] := "cd '" + folder + "' && PATH=$(dirname '" + program + "'):/usr/bin:/bin '" + program + "' check . --library M > out 2>&1";
+  ASSERT(Children.Start(child, "/bin/sh", args, 2) = Children.Ok);
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  IF Children.Succeeded(outcome) THEN answer := ""
+  ELSE
+    ASSERT(Files.ReadText(folder + "/out", 1000000, answer, report) = 0);
+    end := Text.Find(answer, "\n"); IF end >= 0 THEN answer := Slice(answer, 0, end) END;
+    at := Text.LastIndex(answer, "M.ob:"); IF at >= 0 THEN answer := Slice(answer, at + 5, LEN(answer) - at - 5) END
+  END
+RETURN answer
+END Answer;
+
+(* The compiler stops at the first mistake, which may be one that is no matter of syntax. Prints
+   what a person has to look at: another first place or other words. *)
+PROCEDURE Compare(text: BYTES);
+VAR theirs, ours: STRING; f: Source.File; m: Source.Mistake; limits: Source.Limits;
+BEGIN
+  Source.Defaults(limits); limits.version := version;
+  theirs := Answer(text); INC(compared); IF theirs # "" THEN INC(refused) END;
+  IF Source.ParseWithin(text, limits, f) # Source.Ok THEN
+    Source.GetMistake(f, 0, m); ours := Source.PlaceText(m.place) + ": " + Source.Explain(m)
+  END;
+  IF ours # theirs THEN INC(differ); ASSERT(Console.PrintLine("#" + Text.FromInt(compared) + " " + ours + " | " + theirs) = 0) END
+END Compare;
+
+(* A ::hex or ::base64 literal, as a string or a text block, most often with something wrong in it. *)
+PROCEDURE Literal(): BYTES;
+VAR text: BYTES; i, n, c: INTEGER; block: BOOLEAN;
+BEGIN
+  block := Below(2) = 0; text := BYTES("MODULE M;\nCONST a = \""::bytes); IF block THEN text := text + BYTES("\"\"\n  "::bytes) END;
+  n := Below(10);
+  FOR i := 1 TO n DO
+    c := Below(24);
+    IF c < 12 THEN text := text + BYTES("0A"::bytes) ELSIF c < 14 THEN text := text + BYTES(" "::bytes) ELSIF c < 16 THEN text := text + BYTES("="::bytes)
+    ELSIF c = 16 THEN text := text + BYTES("f"::bytes) ELSIF c = 17 THEN text := text + BYTES("+Q"::bytes) ELSIF c = 18 THEN text := text + BYTES("g"::bytes)
+    ELSIF c = 19 THEN text := text + BYTES("\\n"::bytes) ELSIF c = 20 THEN text := text + BYTES("\t"::bytes) ELSIF c = 21 THEN text := text + BYTES("é"::bytes)
+    ELSIF block THEN text := text + BYTES("\n  "::bytes) END
+  END;
+  IF block THEN text := text + BYTES("\n  \"\""::bytes) END;
+  IF Below(2) = 0 THEN text := text + BYTES("\"\u{3A}:hex;\nEND M.\n"::bytes) ELSE text := text + BYTES("\"\u{3A}:base64;\nEND M.\n"::bytes) END
+RETURN text
+END Literal;
+
+PROCEDURE CompareCase(where: INTEGER; text: BYTES; wanted: STRING);
+BEGIN Compare(Cases.Wrapped(where, text))
+END CompareCase;
+
+PROCEDURE Judge;
+VAR seed, count, i, at: INTEGER; word: STRING; report: Files.Report; text: BYTES; f: Source.File;
+BEGIN
+  ASSERT((Process.Argument(1, program) = 0) & (Process.Argument(2, folder) = 0));
+  ASSERT((Process.Argument(3, word) = 0) & (Text.ParseInt(word, seed, at) = 0));
+  ASSERT((Process.Argument(4, word) = 0) & (Text.ParseInt(word, count, at) = 0));
+  text := Cases.Sample();
+  IF Process.ArgumentCount() = 6 THEN ASSERT((Process.Argument(5, word) = 0) & (Files.ReadAll(word, 1000000, text, report) = 0)) END;
+  Random.Seed(random, seed); ASSERT(Source.Parse(text, f) = Source.Ok);
+  word := Answer(text); IF word # "" THEN ASSERT(Console.PrintLine("the compiler refuses the start: " + word) = 0); ASSERT(FALSE) END;
+  IF count = 0 THEN
+    Cases.Mistakes(CompareCase); IF version = Source.Version13 THEN Cases.Encoded(CompareCase) END
+  END;
+  FOR i := 1 TO count DO IF (version = Source.Version13) & (i MOD 2 = 0) THEN Compare(Literal()) ELSE Compare(Changed(f)) END END;
+  ASSERT(Console.PrintLine(Text.FromInt(compared) + " compared, " + Text.FromInt(refused) + " refused by the compiler, " + Text.FromInt(differ) + " to look at") = 0)
+END Judge;
+
+PROCEDURE ShowFile;
+VAR path: STRING; text: BYTES; report: Files.Report; f: Source.File; n: Source.Node; status: INTEGER;
+BEGIN
+  ASSERT((Process.Argument(1, path) = 0) & (Files.ReadAll(path, 100000000, text, report) = 0));
+  status := Source.Parse(text, f); Source.Root(f, n); ASSERT(Console.PrintLine(Shown(n) + "\n" + MistakesOf(f)) = 0)
+END ShowFile;
+
+(* ---- Reading ---- *)
+
+(* The names that a text declares behind its module, each with its comment. *)
+PROCEDURE DocsOf(text: STRING): STRING;
+VAR f: Source.File; n: Source.Node; w: Source.Walker; s: STRING;
+BEGIN
+  ASSERT(Source.Parse(Text.Encode(text), f) = Source.Ok); Source.Root(f, n); Source.Walk(n, w); s := "";
+  WHILE Source.Step(w, n) DO IF Source.Kind(n) = Source.Definition THEN IF s # "" THEN s := s + " " END; s := s + Source.NameOf(n) + Source.Doc(n) END END
+RETURN s
+END DocsOf;
+
+(* The empty lines above the module, without and with a byte order mark in front of them. *)
+PROCEDURE Top(blank: STRING; wanted: INTEGER);
+VAR f: Source.File; n: Source.Node; text: BYTES;
+BEGIN
+  text := Text.Encode(blank) + BYTES("MODULE M; END M."::bytes);
+  ASSERT(Source.Parse(text, f) = Source.Ok); Source.Root(f, n); ASSERT(Source.BlankLinesBefore(n) = wanted);
+  text := Cases.Byte(0EFH) + Cases.Byte(0BBH) + Cases.Byte(0BFH) + text;
+  ASSERT(Source.Parse(text, f) = Source.Ok); Source.Root(f, n); ASSERT(Source.BlankLinesBefore(n) = wanted)   (* with a mark *)
+END Top;
+
+(* The other ways to read a tree, and what they give when there is nothing. *)
+PROCEDURE Reading;
+VAR f: Source.File; n, child, other: Source.Node; w: Source.Walker; limits: Source.Limits; seen, docs: STRING; where: INTEGER; text: BYTES;
+BEGIN
+  ASSERT(Source.Parse(BYTES("MODULE M; CONST a = 1;\n\n\n(* b *)\nVAR b, (** c *) c*: INTEGER; END M."::bytes), f) = Source.Ok);
+  Source.Root(f, n); Source.Walk(n, w);
+  WHILE Source.Step(w, n) DO
+    seen := seen + Source.KindName(Source.Kind(n)) + " "; IF Source.Kind(n) = Source.Constants THEN Source.Skip(w) END;
+    IF Source.Kind(n) = Source.Variables THEN ASSERT((Source.BlankLinesBefore(n) = 2) & (Source.Doc(n) = "")) END;
+    IF Source.Kind(n) = Source.Definition THEN ASSERT(Source.IsExported(n) = (Source.NameOf(n) = "c")); ASSERT((Source.Doc(n) = "(** c *)") = Source.IsExported(n)) END
+  END;
+  ASSERT(Source.Parse(BYTES("MODULE M; (** a *) PROCEDURE (** b *) P*; END P; (** c *) EXTERN \"C\" PROCEDURE Q*; END M."::bytes), f) = Source.Ok);
+  Source.Root(f, other); Source.Walk(other, w); docs := "";
+  WHILE Source.Step(w, other) DO docs := docs + Source.Doc(other) END; ASSERT(docs = "(** b *)(** b *)(** c *)(** c *)");
+  Top("", 0); Top("  ", 0); Top("\n", 1); Top("\n\n", 2); Top("\r\n\r\n", 2); Top("(* a *)\n", 0); Top("\n(* a *)\n", 1); Top("(* a *)\n\n\n", 2);
+  (* The first declaration of a section has the comment before CONST, TYPE or VAR. *)
+  ASSERT(DocsOf("MODULE M; (** a *) CONST A* = 1; B* = 2; (** t *)\n\nTYPE (** T *) T = CHAR; U = CHAR; (** v *) VAR a, b: CHAR; c: CHAR; END M.") = "A(** a *) B T(** T *) U a(** v *) b c");
+  ASSERT(DocsOf("MODULE M; (** a *) CONST (* no *) A* = 1; (** t *) (* no *) TYPE T = CHAR; (** v *) VAR (** V *) a: CHAR; END M.") = "A T a(** V *)");
+  ASSERT(seen = "Module Path Constants Variables VariableList Definition Definition Name Path ");
+  ASSERT(Source.Kind(n) = Source.None); ASSERT(~Source.First(n, child) & ~Source.Next(n) & ~Source.Parent(n, other) & ~Source.Child(n, Source.Body, child));
+  ASSERT((Source.Text(n) = "") & (Source.NameOf(n) = "") & (Source.Doc(n) = "") & (Source.Start(n) = -1) & (Source.Count(n) = 0) & (Source.Role(n) = Source.Whole));
+  ASSERT((Source.FirstToken(n) = -1) & (Source.LastToken(n) = -1) & ~Source.IsBroken(n) & ~Source.IsExported(n) & (Source.BlankLinesBefore(n) = 0));
+  ASSERT(~Source.NodeAt(f, -1, n) & ~Source.NodeAt(f, 100000, n) & ~Source.Owner(f, 0, n, where));
+  (* A node keeps its file, whatever happens to the variable it came from. *)
+  Source.Root(f, n); ASSERT(Source.Parse(BYTES("MODULE N; END N."::bytes), f) = Source.Ok); ASSERT(Source.NameOf(n) = "M");
+  (* The later tags are mistakes only in the earlier language, and the tree has them in both. *)
+  text := BYTES("MODULE M; CONST a = \"0F\"\u{3A}:hex; END M."::bytes); Source.Defaults(limits); ASSERT(Source.ParseWithin(text, limits, f) = Source.Syntax);
+  Source.Root(f, n); seen := Shown(n); limits.version := Source.Version13; ASSERT(Source.ParseWithin(text, limits, f) = Source.Ok); Source.Root(f, n); ASSERT(Shown(n) = seen);
+  (* What is not UTF-8 can still be shown. *)
+  text := BYTES("MODULE M; CONST a = \"x"::bytes) + Cases.Byte(255) + BYTES("y\"; END M."::bytes); ASSERT(Source.Parse(text, f) = Source.Syntax);
+  ASSERT(Source.NodeAt(f, 21, n) & (Source.Text(n) = "\"x\u{FFFD}y\""))
+END Reading;
+
+(* The node at a place, by its kind and its text, or - if there is none. *)
+PROCEDURE At(f: Source.File; line, column: INTEGER): STRING;
+VAR place: Source.Position; n: Source.Node; s: STRING;
+BEGIN
+  place.line := line; place.column := column; s := "-"; IF Source.NodeAtPlace(f, place, n) THEN s := Source.KindName(Source.Kind(n)) + " " + Source.NameOf(n) END
+RETURN s
+END At;
+
+PROCEDURE Places;
+VAR f: Source.File; place, other: Source.Position; i, at: INTEGER; text: BYTES;
+BEGIN
+  text := BYTES("(* A *)\nMODULE M; (* \u{E9} *) VAR\r\n  long: T; (* c *)\n\nBEGIN Go(long) END M.\n! end"::bytes); ASSERT(Source.Parse(text, f) = Source.Ok);
+  (* At each letter of a name; at the blank and the comment between nodes; at line breaks. *)
+  ASSERT((At(f, 3, 3) = "Definition long") & (At(f, 3, 6) = "Definition long") & (At(f, 3, 7) = "VariableList ") & (At(f, 5, 10) = "Name long") & (At(f, 5, 7) = "Name Go"));
+  ASSERT((At(f, 3, 2) = "Variables ") & (At(f, 3, 14) = "Module M") & (At(f, 2, 12) = "Module M") & (At(f, 2, 14) = "Module M") & (At(f, 2, 22) = "Variables ") & (At(f, 4, 1) = "Module M"));
+  (* Before and behind the module, at the end, and where the text has nothing. *)
+  ASSERT((At(f, 1, 1) = "-") & (At(f, 5, 21) = "Module M") & (At(f, 5, 22) = "-") & (At(f, 6, 1) = "-") & (At(f, 6, 6) = "-") & (At(f, 6, 7) = "-") & (At(f, 7, 1) = "-"));
+  ASSERT((At(f, 3, 99) = "-") & (At(f, 2, 23) = "-") & (At(f, 0, 1) = "-") & (At(f, 3, 0) = "-") & (At(f, -1, -1) = "-"));
+  (* Back from the place of every byte, and of the end, to the start of its character. *)
+  FOR i := 0 TO LEN(text) DO
+    Source.Place(f, i, place); at := Source.ByteAt(f, place); Source.Place(f, at, other);
+    ASSERT(((at = i) OR (at = i - 1) & ((text[at] = 13) OR (text[at] >= 128))) & (other.line = place.line) & (other.column = place.column) & (Source.PlaceText(place) = Text.FromInt(place.line) + ":" + Text.FromInt(place.column)))
+  END;
+  ASSERT(Source.Parse(BYTES(""::bytes), f) = Source.Syntax); place.line := 1; place.column := 1; ASSERT((Source.ByteAt(f, place) = 0) & (At(f, 1, 1) = "-"))
+END Places;
+
+(* ---- Limits ---- *)
+
+PROCEDURE Limits;
+VAR limits: Source.Limits; f: Source.File; text: BYTES; i: INTEGER; n: Source.Node;
+BEGIN
+  text := Cases.Sample(); IF Source.Parse(text, f) # Source.Ok THEN Fail(text, "no mistakes", MistakesOf(f)) END; Source.Defaults(limits); ASSERT(limits.bytes = Source.MaxBytes);
+  limits.bytes := LEN(text); ASSERT(Source.ParseWithin(text, limits, f) = Source.Ok);
+  limits.bytes := LEN(text) - 1; ASSERT(Source.Parse(BYTES("MODULE A; END A."::bytes), f) = Source.Ok);
+  ASSERT(Source.ParseWithin(text, limits, f) = Source.TooLarge); Source.Root(f, n); ASSERT(Source.NameOf(n) = "A");
+  Source.Defaults(limits); limits.depth := 3; ASSERT(Source.ParseWithin(text, limits, f) = Source.TooDeep); ASSERT(Source.NameOf(n) = "A");
+  (* As deep as the text says: 200000 parentheses. *)
+  text := BYTES("MODULE A; CONST c = "::bytes); FOR i := 1 TO 200000 DO text := text + BYTES("("::bytes) END; text := text + BYTES("1"::bytes);
+  FOR i := 1 TO 200000 DO text := text + BYTES(")"::bytes) END; text := text + BYTES("; END A."::bytes);
+  ASSERT(Source.Parse(text, f) = Source.Ok);
+  Source.Defaults(limits); ASSERT(limits.version = Source.Version12); Source.GetLimits(f, limits); ASSERT((limits.version = Source.Version12) & (Source.Newest = Source.Version13))
+END Limits;
+
+(* A module of semicolons with 100 * 2 ^ doubled bytes, and about as many tokens. *)
+PROCEDURE Semicolons(doubled: INTEGER): BYTES;
+VAR text: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 1 TO 10 DO text := text + BYTES("; ; ; ; ; "::bytes) END; FOR i := 1 TO doubled DO text := text + text END;
+  text := BYTES("MODULE M; BEGIN "::bytes) + text; text := text + BYTES("END M."::bytes)
+RETURN text
+END Semicolons;
+
+PROCEDURE TimeOf(clock: Time.Clock; text: BYTES; times: INTEGER): INTEGER;
+VAR start: Time.Instant; time: Time.Duration; f: Source.File; i: INTEGER;
+BEGIN
+  Time.Now(clock, start); FOR i := 1 TO times DO ASSERT(Source.Parse(text, f) = Source.Ok) END; ASSERT(Time.Since(clock, start, time))
+RETURN Time.InNanoseconds(time)
+END TimeOf;
+
+(* The tables of a file grow at their end, without a copy for each block. So one text of 819211 tokens takes as
+   long as 16 texts of 51211, and with copies four times as long or more. A program cannot count the bytes that are
+   copied. This compares times, and stops at the first of three tries that is good, so that a busy machine does no harm. *)
+PROCEDURE Growth;
+VAR clock: Time.Clock; tries, once, parts: INTEGER; large, small: BYTES;
+BEGIN
+  Time.System(clock); large := Semicolons(13); small := Semicolons(9); tries := 0;
+  REPEAT
+    INC(tries); once := TimeOf(clock, large, 1); parts := TimeOf(clock, small, 16);
+    ASSERT(Console.PrintLine("one large text in " + Text.FromInt(once DIV 1000000) + " ms, as much in 16 texts in " +
+      Text.FromInt(parts DIV 1000000) + " ms") = 0)
+  UNTIL (once < 2 * parts) OR (tries = 3);
+  ASSERT(once < 2 * parts)
+END Growth;
+
+(* The time to read all comments: of the whole file, and of each node. *)
+PROCEDURE TimeOfComments(f: Source.File; clock: Time.Clock): INTEGER;
+VAR start: Time.Instant; time: Time.Duration; n: Source.Node; w: Source.Walker; c: Source.Comments; one: Source.Comment; where, length, all: INTEGER;
+BEGIN
+  Time.Now(clock, start); Source.Root(f, n); length := 0; all := 0;
+  Source.OpenComments(c, n, Source.Every); WHILE Source.NextComment(c, one) DO INC(length, LEN(one.text)); INC(all) END;
+  Source.Walk(n, w);
+  WHILE Source.Step(w, n) DO
+    FOR where := Source.Above TO Source.Inside DO Source.OpenComments(c, n, where); WHILE Source.NextComment(c, one) DO DEC(all) END END
+  END;
+  ASSERT((length > 0) & (all = 0) & Time.Since(clock, start, time))
+RETURN Time.InNanoseconds(time)
+END TimeOfComments;
+
+PROCEDURE Times(count: INTEGER; part: BYTES): BYTES;
+VAR text: BYTES;
+BEGIN
+  WHILE count > 0 DO IF ODD(count) THEN text := text + part END; part := part + part; count := count DIV 2 END
+RETURN text
+END Times;
+
+(* 16 times as many comments side by side, statements inside each other with a comment in each, expressions like that, many
+   fields in a type that is deep inside others, or bytes that are no characters in one comment take about 16 times as long, not 256 times. *)
+PROCEDURE Hostile;
+VAR clock: Time.Clock; tries, shape: INTEGER; large, small: Source.File;
+
+  PROCEDURE Make(shape, count: INTEGER; VAR f: Source.File);
+  VAR text: BYTES;
+  BEGIN
+    text := BYTES("MODULE M; (* a *)"::bytes);
+    IF shape = 0 THEN text := text + Times(count, BYTES("(* b *)"::bytes)) + BYTES("CONST a = 1;"::bytes)
+    ELSIF shape = 1 THEN text := text + BYTES("BEGIN "::bytes) + Times(count, BYTES("IF a THEN (* b *)"::bytes)) + Times(count, BYTES("END (* c *)"::bytes))
+    ELSIF shape = 2 THEN text := text + BYTES("BEGIN a := "::bytes) + Times(count, BYTES("((* b *)"::bytes)) + BYTES("a"::bytes) + Times(count, BYTES("(* c *))"::bytes))
+    ELSIF shape = 3 THEN
+      text := text + BYTES("VAR v: "::bytes) + Times(4 * count, BYTES("ARRAY 2 OF "::bytes)) + BYTES("RECORD "::bytes) + Times(count, BYTES("a: CHAR; (* b *) "::bytes)) + BYTES("a: CHAR END;"::bytes)
+    ELSE text := text + BYTES("(*"::bytes) + Times(count, Cases.Byte(255)) + BYTES("*)"::bytes) END;
+    text := text + BYTES(" END M."::bytes); ASSERT(Source.Parse(text, f) = ORD(shape = 4))
+  END Make;
+
+BEGIN
+  Time.System(clock);
+  FOR shape := 0 TO 4 DO
+    Make(shape, 500, small); Make(shape, 8000, large); tries := 0;
+    WHILE TimeOfComments(large, clock) > 40 * TimeOfComments(small, clock) DO INC(tries); ASSERT(tries <= 2) END
+  END
+END Hostile;
+
+PROCEDURE main(): INTEGER;
+VAR word: STRING;
+BEGIN
+  IF (Process.ArgumentCount() >= 5) & (Process.Argument(0, word) = 0) & (word = "judge") THEN version := Source.Version12; Judge
+  ELSIF (Process.ArgumentCount() >= 5) & (Process.Argument(0, word) = 0) & (word = "judge13") THEN version := Source.Version13; Judge
+  ELSIF (Process.ArgumentCount() = 2) & (Process.Argument(0, word) = 0) & (word = "show") THEN ShowFile
+  ELSE
+    Groups;
+    Cases.Trees(TryTree); ASSERT(failed = 0);           (* trees *)
+    Cases.Mistakes(TryMistakes); ASSERT(failed = 0);    (* mistakes *)
+    Cases.Encoded(TryEncoded); ASSERT(failed = 0);      (* encoded *)
+    Cases.Comments(TryComments); ASSERT(failed = 0);    (* comments *)
+    Reading; Places; Limits; Growth; Hostile; Noise
+  END
+RETURN 0
+END main;
+
+END Main.

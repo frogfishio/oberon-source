@@ -1,0 +1,173 @@
+(* A second and simple way to say what edits do: write the tree again as words, without what goes. *)
+MODULE Judge;
+IMPORT Source, T := Source.Tokens, Text;
+
+CONST Max* = 8; Replace* = 1; Before* = 2; After* = 3; Remove* = 4;
+
+TYPE Script* = RECORD count*: INTEGER; kind*: ARRAY Max OF INTEGER; node*: ARRAY Max OF Source.Node; text*: ARRAY Max OF STRING END;
+
+PROCEDURE Same(a, b: Source.Node): BOOLEAN;
+RETURN Source.Number(a) = Source.Number(b)
+END Same;
+
+PROCEDURE IsIn(a, b: Source.Node): BOOLEAN;
+RETURN (Source.FirstToken(a) >= Source.FirstToken(b)) & (Source.LastToken(a) <= Source.LastToken(b)) & (Source.Number(a) <= Source.Number(b))
+END IsIn;
+
+(* The largest node with the same bytes. *)
+PROCEDURE Widen*(VAR n: Source.Node);
+VAR up: Source.Node;
+BEGIN WHILE Source.Parent(n, up) & (Source.Start(up) = Source.Start(n)) & (Source.Count(up) = Source.Count(n)) DO n := up END
+END Widen;
+
+(* What stands between the elements of a list, by what the element is. *)
+PROCEDURE Sign(list, n: Source.Node): INTEGER;
+VAR up, kind, sign: INTEGER;
+BEGIN
+  up := Source.Kind(list); kind := Source.Kind(n); sign := 0;
+  IF kind = Source.Error THEN sign := 0
+  ELSIF (kind = Source.Definition) & ((up = Source.VariableList) OR (up = Source.FieldList) OR (up = Source.ParameterList)) OR
+    (kind = Source.Import) OR (Source.Role(n) = Source.Length) OR (Source.Role(n) = Source.Label) OR (up = Source.Set) OR (up = Source.Arguments) OR
+    (up = Source.Index) OR (up = Source.HintList) THEN sign := T.Comma
+  ELSIF kind = Source.Arm THEN sign := T.Bar
+  ELSIF (kind = Source.Constant) OR (kind = Source.TypeDeclaration) OR (kind = Source.VariableList) OR (kind = Source.FieldList) OR
+    (kind = Source.ParameterList) OR (kind = Source.Procedure) OR (kind = Source.Foreign) OR (kind = Source.HintField) OR (up = Source.Statements)
+  THEN sign := T.Semicolon END
+RETURN sign
+END Sign;
+
+(* Is a node removed, or a list without elements that nobody needs? *)
+PROCEDURE Gone*(s: Script; n: Source.Node): BOOLEAN;
+VAR i, kind, elements: INTEGER; gone, more: BOOLEAN; child: Source.Node;
+BEGIN
+  gone := FALSE; FOR i := 0 TO s.count - 1 DO gone := gone OR (s.kind[i] = Remove) & Same(s.node[i], n) END;
+  kind := Source.Kind(n);
+  IF ~gone & ((kind >= Source.Imports) & (kind <= Source.VariableList) & (kind # Source.Import) & (kind # Source.Constant) & (kind # Source.TypeDeclaration) OR
+    (kind = Source.ParameterList) OR (kind = Source.FieldList) OR (kind = Source.Statements))
+  THEN
+    more := Source.First(n, child); elements := 0; gone := TRUE;
+    WHILE more & gone DO IF Sign(n, child) # 0 THEN INC(elements); gone := Gone(s, child) END; more := Source.Next(child) END;
+    gone := gone & (elements > 0)
+  END
+RETURN gone
+END Gone;
+
+PROCEDURE Shown*(f: Source.File; from, to: INTEGER): STRING;
+VAR s: STRING; all: BYTES; i, at: INTEGER; one: ARRAY 1 OF BYTE; part: BYTES;
+BEGIN
+  all := Source.Bytes(f); FOR i := from TO to - 1 DO one[0] := all[i]; part := part + BYTES(one) END;
+  IF Text.Decode(part, s, at) # 0 THEN s := "?" END
+RETURN s
+END Shown;
+
+PROCEDURE Word(f: Source.File; i: INTEGER): STRING;
+VAR t: T.Token; result: STRING; at, end: INTEGER;
+BEGIN
+  Source.GetToken(f, i, t);
+  IF ~T.IsAside(t.kind) THEN
+    at := t.start; end := t.start + t.count; result := Shown(f, at, end); IF t.kind # T.Tag THEN result := " " + result END
+  END
+RETURN result
+END Word;
+
+(* All words of a file. *)
+PROCEDURE Words*(f: Source.File): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN FOR i := 0 TO Source.TokenCount(f) - 1 DO s := s + Word(f, i) END
+RETURN s
+END Words;
+
+PROCEDURE Without(s: STRING): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, 0, LEN(s) - 6, part))
+RETURN part
+END Without;
+
+(* The words of a node after the edits. fine becomes FALSE for a list with more or fewer separators than usual. *)
+PROCEDURE Render*(s: Script; f: Source.File; n: Source.Node; VAR fine: BOOLEAN): STRING;
+VAR result, front, back, inside, head, tail, middle, sign, one: STRING; i, elements, signs, left: INTEGER; replaced, more, cut, begin: BOOLEAN; child: Source.Node;
+BEGIN
+  replaced := FALSE;
+  FOR i := 0 TO s.count - 1 DO
+    IF Same(s.node[i], n) THEN
+      IF s.kind[i] = Before THEN front := front + " " + s.text[i] ELSIF s.kind[i] = After THEN back := back + " " + s.text[i]
+      ELSIF s.kind[i] = Replace THEN inside := " " + s.text[i]; replaced := TRUE END
+    END
+  END;
+  IF ~replaced THEN
+    (* How many elements, how many of them go, and how many separators. *)
+    more := Source.First(n, child); elements := 0; signs := 0; cut := FALSE; i := Source.FirstToken(n);
+    WHILE i <= Source.LastToken(n) DO
+      IF more & (i = Source.FirstToken(child)) THEN
+        IF Sign(n, child) # 0 THEN INC(elements); cut := cut OR Gone(s, child); sign := T.Spelling(Sign(n, child)) END;
+        i := Source.LastToken(child); more := Source.Next(child)
+      ELSIF (elements > 0) & (Word(f, i) = " " + sign) THEN INC(signs) END;
+      INC(i)
+    END;
+    IF cut & (signs # elements) & (signs # elements - 1) OR cut & ((Source.Kind(n) = Source.Hint) OR (Source.Kind(n) = Source.Case) & (signs = elements)) THEN fine := FALSE END;
+    IF cut & (Source.Kind(n) = Source.Module) THEN signs := elements END;
+    more := Source.First(n, child); left := elements; i := Source.FirstToken(n);
+    WHILE i <= Source.LastToken(n) DO
+      IF more & (i = Source.FirstToken(child)) THEN
+        IF ~cut OR (Sign(n, child) = 0) THEN
+          begin := (Source.Kind(child) = Source.Statements) & Gone(s, child) & ((Source.Kind(n) = Source.Module) OR (Source.Kind(n) = Source.Procedure));
+          IF begin THEN
+            IF elements = left THEN ASSERT(Text.EndsWith(head, " BEGIN")); one := Without(head) ELSE ASSERT(Text.EndsWith(tail, " BEGIN")); one := Without(tail) END;
+            IF elements = left THEN head := one ELSE tail := one END
+          ELSIF ~Gone(s, child) THEN
+            IF elements = left THEN head := head + Render(s, f, child, fine) ELSE tail := tail + Render(s, f, child, fine) END
+          END
+        ELSE
+          DEC(left);
+          IF ~Gone(s, child) THEN IF (middle # "") & (signs < elements) THEN middle := middle + " " + sign END;
+            middle := middle + Render(s, f, child, fine); IF signs = elements THEN middle := middle + " " + sign END
+          END
+        END;
+        i := Source.LastToken(child); more := Source.Next(child)
+      ELSIF cut & (left < elements) & (Word(f, i) = " " + sign) & (tail = "") THEN
+      ELSIF elements = left THEN head := head + Word(f, i) ELSE tail := tail + Word(f, i) END;
+      INC(i)
+    END;
+    inside := head + middle + tail
+  END;
+  result := front + inside + back
+RETURN result
+END Render;
+
+(* Is there something that no order of the edits could do? *)
+PROCEDURE Conflict*(s: Script): BOOLEAN;
+VAR i, j: INTEGER; up: Source.Node; found, more: BOOLEAN;
+BEGIN
+  found := FALSE;
+  FOR i := 0 TO s.count - 1 DO
+    FOR j := 0 TO s.count - 1 DO
+      IF (i # j) & (s.kind[i] = Replace) & IsIn(s.node[j], s.node[i]) THEN
+        found := found OR ~Same(s.node[i], s.node[j]) OR (s.kind[j] = Replace) OR (s.kind[j] = Remove)
+      ELSIF (i # j) & (s.kind[i] = Remove) & IsIn(s.node[j], s.node[i]) THEN found := TRUE END
+    END;
+    (* Inside a list that goes with its elements, but not one of them. *)
+    up := s.node[i]; more := TRUE; IF s.kind[i] = Remove THEN WHILE more & Gone(s, up) DO more := Source.Parent(up, up) END END;
+    WHILE more DO found := found OR Gone(s, up); more := Source.Parent(up, up) END
+  END
+RETURN found
+END Conflict;
+
+(* The comments that stay. *)
+PROCEDURE Remarks*(s: Script; f: Source.File): STRING;
+VAR i, j, where: INTEGER; n, up: Source.Node; goes, more: BOOLEAN; result: STRING; t: T.Token;
+BEGIN
+  FOR i := 0 TO Source.TokenCount(f) - 1 DO
+    Source.GetToken(f, i, t);
+    IF (t.kind = T.Comment) OR (t.kind = T.Doc) OR (t.kind = T.LineComment) THEN
+      goes := FALSE; FOR j := 0 TO s.count - 1 DO
+        goes := goes OR ((s.kind[j] = Replace) OR (s.kind[j] = Remove)) & (i > Source.FirstToken(s.node[j])) & (i < Source.LastToken(s.node[j]))
+      END;
+      ASSERT(Source.Owner(f, t.start, n, where)); up := n; more := where # Source.Inside;
+      WHILE more DO goes := goes OR Gone(s, up); more := Source.Parent(up, up) END;
+      IF ~goes THEN result := result + Shown(f, t.start, t.start + t.count) + "\n" END
+    END
+  END
+RETURN result
+END Remarks;
+
+END Judge.

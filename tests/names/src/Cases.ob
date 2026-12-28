@@ -1,0 +1,184 @@
+(* Files, and what their names mean; renamings, and what they give. A file ends at ###. *)
+MODULE Cases;
+TYPE Meaning* = PROCEDURE (files, wanted: STRING); Renaming* = PROCEDURE (files: STRING; column: INTEGER; name, wanted: STRING);
+
+(* For each name that is used, the line and the column of its declaration, with the number of the file if it is another one. *)
+PROCEDURE Meanings*(try: Meaning);
+BEGIN
+  (* A declaration hides one further out in its whole block. *)
+  try("MODULE M; CONST a = 1; VAR b: INTEGER; PROCEDURE P(b: INTEGER): INTEGER; VAR a: INTEGER; BEGIN a := b RETURN a END P; BEGIN b := P(a) END M.",
+    " a>1:78 b>1:52 a>1:78 P>1:50 b>1:28 P>1:50 a>1:17 M>1:8");
+  try("MODULE M; PROCEDURE P; VAR x: INTEGER; PROCEDURE Q; BEGIN x := 1 END Q; BEGIN Q; P END P; END M.",
+    " x>1:28 Q>1:50 Q>1:50 P>1:21 P>1:21 M>1:8");
+  try("MODULE M; CONST a = 1; PROCEDURE P; CONST b = a; a = 2; END P; END M.",
+    " a>1:50 P>1:34 M>1:8");
+  (* The types of parameters and of the result are looked up outside of the procedure. *)
+  try("MODULE M; TYPE T = INTEGER; F = PROCEDURE (T: T): T; PROCEDURE P(T: T; b: T): T; TYPE U = T; RETURN 1 END P; END M.",
+    " T>1:16 T>1:16 T>1:16 T>1:16 T>1:16 T>1:66 P>1:64 M>1:8");
+  try("MODULE M; TYPE T = INTEGER; F = PROCEDURE (T: T; b: T): T; END M.",
+    " T>1:16 T>1:16 T>1:16 M>1:8");
+  (* Names of the language, and hiding them. *)
+  try("MODULE M; IMPORT SYSTEM; VAR a: SET; b: INTEGER; BEGIN INCL(a, 1); b := LEN(a) + SYSTEM.ADR(a) END M.",
+    " a>1:30 b>1:38 a>1:30 SYSTEM>1:18 a>1:30 M>1:8");
+  try("MODULE M; CONST LEN = 1; VAR b: INTEGER; BEGIN b := LEN + ABS(b); INTEGERS := 1 END M.",
+    " b>1:30 LEN>1:17 b>1:30 INTEGERS?missing M>1:8");
+  (* Two declarations. *)
+  try("MODULE M; VAR a, b, a: INTEGER; PROCEDURE P(a: INTEGER); VAR a: CHAR; BEGIN a := 1 END P; BEGIN a := b END M.",
+    " a?ambiguous a?ambiguous a?ambiguous a?ambiguous a?ambiguous P>1:43 a?ambiguous b>1:18 M>1:8");
+  (* Imports. *)
+  try("MODULE M; IMPORT A, B := X.Y, X.Z; VAR a: A.T; b: B.T; BEGIN a.x := A.x; b := Z.c; A.p.q := B.r[1].s END M. ### MODULE A; TYPE T* = RECORD x*: INTEGER END; VAR x*: INTEGER; p*: POINTER TO T; END A.",
+    " A>1/1:8 B>1:21 X.Y?unread in X.Y X.Z?unread in X.Z A>1:18 T>1/1:16 B>1:21 T?unread in X.Y a>1:40 x>1/1:28 A>1:18 x>1/1:49 b>1:48 Z>1:31 c?unread in X.Z A>1:18 p>1/1:62 q?missing B>1:21 r?unread in X.Y s?unread in X.Y M>1:8 T>1:16 A>1:8");
+  try("MODULE M; IMPORT A; VAR A: INTEGER; BEGIN A := 1 END M.",
+    " A?ambiguous A?unread in A A?ambiguous A?ambiguous M>1:8");
+  try("MODULE M; IMPORT A; PROCEDURE P; VAR A: RECORD x: INTEGER END; BEGIN A.x := 1 END P; BEGIN A.x := 1 END M. ### MODULE A; VAR x*: CHAR; END A.",
+    " A>1/1:8 A>1:38 x>1:48 P>1:31 A>1:18 x>1/1:15 M>1:8 A>1:8");
+  try("MODULE M; IMPORT M := A; BEGIN M.x := 1 END M. ### MODULE A; VAR x: CHAR; END A.",
+    " M>1:18 A>1/1:8 M>1:18 x>1/1:15 M>1:8 A>1:8");
+  (* Parts of a module share everything but their imports. *)
+  try("MODULE M; IMPORT A; PROCEDURE P; BEGIN Q; A.x := b; B.x := 1 END P; END M. ### MODULE M; IMPORT B := A; VAR b: INTEGER; PROCEDURE Q; BEGIN P; B.x := b; A.x := 1 END Q; END M. ### MODULE A; VAR x*: INTEGER; END A.",
+    " A>2/1:8 Q>1/1:52 A>1:18 x>2/1:15 b>1/1:30 B?missing x?missing P>1:31 M>1:8 M>0/1:8 B>1:18 A>2/1:8 P>0/1:31 B>1:18 x>2/1:15 b>1:30 A?missing x?missing Q>1:52 M>0/1:8 A>1:8");
+  (* Fields: pointers, arrays, bases. *)
+  try("MODULE M; TYPE P = POINTER TO R; R = RECORD x: INTEGER; next: P; g: ARRAY 2, 3 OF ARRAY 4 OF S END; S = RECORD y: P END; VAR p: P; a: ARRAY 2 OF R; BEGIN p.next.next^.x := a[1].x; a[0].g[1, 2][3].y.x := 1; a[0].g[1][2, 3].y := p; a[0].g[1, 2].y := p END M.",
+    " R>1:34 P>1:16 S>1:101 P>1:16 P>1:16 R>1:34 p>1:126 next>1:57 next>1:57 x>1:45 a>1:132 x>1:45 a>1:132 g>1:66 y>1:112 x>1:45 a>1:132 g>1:66 y>1:112 p>1:126 a>1:132 g>1:66 y?missing p>1:126 M>1:8");
+  try("MODULE M; TYPE R = RECORD x: INTEGER END; E = RECORD (R) y: INTEGER END; F = RECORD (E) x: INTEGER END; VAR e: E; f: F; BEGIN e.x := e.y; f.x := f.y; e.z := 1 END M.",
+    " R>1:16 E>1:43 x?ambiguous E>1:43 F>1:74 e>1:109 x>1:27 e>1:109 y>1:58 f>1:115 x?ambiguous f>1:115 y>1:58 e>1:109 z?missing M>1:8");
+  try("MODULE M; IMPORT A; TYPE E = RECORD (A.R) h: INTEGER END; VAR e: E; r: A.R; BEGIN e.h := e.s; r.h := r.s END M. ### MODULE A; TYPE R* = RECORD h, s*: INTEGER END; END A.",
+    " A>1/1:8 A>1:18 R>1/1:16 E>1:26 A>1:18 R>1/1:16 e>1:63 h>1:43 e>1:63 s>1/1:31 r>1:69 h>1/1:28 r>1:69 s>1/1:31 M>1:8 A>1:8");
+  try("MODULE M; IMPORT A; TYPE E = RECORD (A.R) h: INTEGER END; VAR e: E; BEGIN e.h := e.s; e.s.t := e.h.t END M.",
+    " A?unread in A A>1:18 R?unread in A E>1:26 e>1:63 h>1:43 e>1:63 s?unread in A e>1:63 s?unread in A t?unread in A e>1:63 h>1:43 t?missing M>1:8");
+  try("MODULE M; TYPE A = B; B = A; VAR a: A; r: RECORD (R) x: R END; BEGIN a.x := r.x.y END M.",
+    " B>1:23 A>1:16 A>1:16 R?missing R?missing a>1:34 x?missing r>1:40 x>1:54 y?missing M>1:8");
+  (* Two records that extend each other: one of them is taken as the first. *)
+  try("MODULE M; TYPE R = RECORD (E) x: INTEGER END; E = RECORD (R) y: INTEGER END; VAR r: R; e: E; BEGIN r.x := e.y; r.z := e.x END M.",
+    " E>1:47 R>1:16 R>1:16 E>1:47 r>1:82 x>1:31 e>1:88 y>1:62 r>1:82 z?missing e>1:88 x?missing M>1:8");
+  (* Fields of one name in records that extend the same one, and in one that extends one of these. *)
+  try("MODULE M; TYPE R = RECORD END; A = RECORD (R) g: SET END; B = RECORD (R) g: CHAR END; C = RECORD (A) h: SET END; VAR a: A; b: B; c: C; r: R; BEGIN a.g := b.g; c.g := r.g; b.h := c.h END M.",
+    " R>1:16 R>1:16 A>1:32 A>1:32 B>1:59 C>1:87 R>1:16 a>1:118 g>1:47 b>1:124 g>1:74 c>1:130 g>1:47 r>1:136 g?missing b>1:124 h?missing c>1:130 h>1:102 M>1:8");
+  (* Blanks and comments in the name of a module. *)
+  try("MODULE M; IMPORT B := Net . (* a *) Http; BEGIN B.x := 1 END M. ### MODULE Net.Http; VAR x*: INTEGER; END Net . Http.",
+    " B>1:18 Net.Http>1/1:8 B>1:18 x>1/1:22 M>1:8 Net.Http>1:8");
+  (* Type guards, and the arms of a type CASE. *)
+  try("MODULE M; TYPE R = RECORD END; E = RECORD (R) x: INTEGER END; P = POINTER TO R; Q = POINTER TO E; VAR p: P; PROCEDURE T(VAR r: R); BEGIN r(E).x := 1; r.x := 2; CASE r OF E: r.x := r(R).x | R: r.x := 3 END; r.x := 4 END T; BEGIN p(Q).x := 1; p(Q)(Q).x := p(P).x END M.",
+    " R>1:16 R>1:16 E>1:32 P>1:63 R>1:16 r>1:125 E>1:32 x>1:47 r>1:125 x?missing r>1:125 E>1:32 r>1:125 x>1:47 r>1:125 R>1:16 x?missing R>1:16 r>1:125 x?missing r>1:125 x?missing T>1:119 p>1:103 Q>1:81 x>1:47 p>1:103 Q>1:81 Q>1:81 x>1:47 p>1:103 P>1:63 x?missing M>1:8");
+  try("MODULE M; IMPORT A; VAR p: A.P; PROCEDURE T(p: A.P); BEGIN CASE p OF A.Q: p.x := 1 | A.P: p.x := 2 END END T; BEGIN p(A.Q).x := p.x END M. ### MODULE A; TYPE R* = RECORD END; E* = RECORD (R) x*: INTEGER END; P* = POINTER TO R; Q* = POINTER TO E; END A.",
+    " A>1/1:8 A>1:18 P>1/1:66 A>1:18 P>1/1:66 p>1:45 A>1:18 Q>1/1:85 p>1:45 x>1/1:49 A>1:18 P>1/1:66 p>1:45 x?missing T>1:43 p>1:25 A>1:18 Q>1/1:85 x>1/1:49 p>1:25 x?missing M>1:8 R>1:16 R>1:16 E>1:33 A>1:8");
+  (* Nothing in a hint is looked up, and a call has no fields. *)
+  try("@hint(tool.a; b = c) MODULE M; CONST b = 1; TYPE F = PROCEDURE (): INTEGER; VAR r: RECORD f: F; g: ARRAY 2 OF F END; BEGIN r.g[r.f()] := r.f; b := r.g[1]() END M.",
+    " F>1:50 F>1:50 r>1:81 g>1:97 r>1:81 f>1:91 r>1:81 f>1:91 b>1:38 r>1:81 g>1:97 M>1:29");
+  try("MODULE M; EXTERN \"C\" PROCEDURE open(path: CSTRING): INTEGER; PROCEDURE P; VAR i: INTEGER; BEGIN FOR i := 1 TO 2 DO i := open(path) END END P; END M.",
+    " i>1:79 i>1:79 open>1:32 path?missing P>1:72 M>1:8")
+END Meanings;
+
+(* What is at a column gets a new name; + is RenameExported. The result is the new text of all files, or the status, the
+   name that is in the way, and the reason. *)
+PROCEDURE Renamings*(try: Renaming);
+BEGIN
+  (* Renaming a declaration and its uses. *)
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 15, "sum",
+    "MODULE M; VAR sum: INTEGER; PROCEDURE P(b: INTEGER); BEGIN sum := b END P; BEGIN P(sum) END M.");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 37, "Set",
+    "MODULE M; VAR a: INTEGER; PROCEDURE Set(b: INTEGER); BEGIN a := b END Set; BEGIN Set(a) END M.");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 58, "c",
+    "MODULE M; VAR c: INTEGER; PROCEDURE P(b: INTEGER); BEGIN c := b END P; BEGIN P(c) END M.");
+  (* The same place has it already, or a name would mean something else. *)
+  try("MODULE M; VAR a, b: INTEGER; BEGIN a := b END M.", 15, "b",
+    "11 0/1:15: there is another b in the same place");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 15, "b",
+    "12 0/1:58: this name would mean another declaration");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 39, "a",
+    "12 0/1:58: this name would mean another declaration");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 39, "P",
+    "MODULE M; VAR a: INTEGER; PROCEDURE P(P: INTEGER); BEGIN a := P END P; BEGIN P(a) END M.");
+  try("MODULE M; VAR a: INTEGER; PROCEDURE P(b: INTEGER); BEGIN a := b END P; BEGIN P(a) END M.", 15, "INTEGER",
+    "12 0/1:18: this name would mean another declaration");
+  try("MODULE M; VAR a: INTEGER; BEGIN a := ABS(a) END M.", 15, "ABS",
+    "12 0/1:38: this name would mean another declaration");
+  try("MODULE M; VAR a: INTEGER; BEGIN a := ABS(a) END M.", 15, "LEN",
+    "MODULE M; VAR LEN: INTEGER; BEGIN LEN := ABS(LEN) END M.");
+  try("MODULE M; VAR a: INTEGER; BEGIN a := c END M.", 15, "c",
+    "12 0/1:38: this name would mean another declaration");
+  (* What is no name, or needed as it is. *)
+  try("MODULE M; VAR a: INTEGER; END M.", 15, "END",
+    "10: 'END' is no name");
+  try("MODULE M; VAR a: INTEGER; END M.", 15, "a b",
+    "10: 'a b' is no name");
+  try("MODULE M; VAR a: INTEGER; END M.", 15, "",
+    "10: '' is no name");
+  try("MODULE M; VAR a: INTEGER; END M.", 15, "a",
+    "MODULE M; VAR a: INTEGER; END M.");
+  try("MODULE M; VAR a: INTEGER; END M.", 18, "b",
+    "15 0/1:18: this name belongs to the language");
+  try("MODULE M; VAR a: INTEGER; END M.", 8, "b",
+    "15 0/1:8: the name of a module stands in file names and manifests too");
+  try("MODULE Main; PROCEDURE main(): INTEGER; RETURN 0 END main; END Main.", 24, "start",
+    "15 0/1:24: a program starts with Main.main");
+  try("MODULE M; PROCEDURE main(): INTEGER; RETURN 0 END main; END M.", 21, "start",
+    "MODULE M; PROCEDURE start(): INTEGER; RETURN 0 END start; END M.");
+  try("MODULE M; VAR a, a: INTEGER; END M.", 15, "b",
+    "13 0/1:15: it is declared twice");
+  try("MODULE M; VAR a: INTEGER BEGIN END M.", 15, "b",
+    "16: a file of module M has mistakes");
+  (* What others may use. *)
+  try("MODULE M; VAR a*: INTEGER; BEGIN a := 1 END M.", 15, "b",
+    "14 0/1:15: modules that are not among these files may use it");
+  try("MODULE M; VAR a*, b: INTEGER; BEGIN a := 1 END M.", 15, "b",
+    "11 0/1:15: there is another b in the same place");
+  try("MODULE M; VAR a*: INTEGER; BEGIN a := 1 END M. ### MODULE N; IMPORT M, X := M; CONST a = 1; BEGIN M.a := X.a + a END N.", 15, "+b",
+    "MODULE M; VAR b*: INTEGER; BEGIN b := 1 END M. ### MODULE N; IMPORT M, X := M; CONST a = 1; BEGIN M.b := X.b + a END N.");
+  try("MODULE M; IMPORT N; PROCEDURE a*; END a; BEGIN a; N.b END M. ### MODULE N; VAR b*: PROCEDURE; END N.", 31, "+b",
+    "MODULE M; IMPORT N; PROCEDURE b*; END b; BEGIN b; N.b END M. ### MODULE N; VAR b*: PROCEDURE; END N.");
+  (* The two names of A.T where only a type or a label can stand: each is renamed by itself. *)
+  try("MODULE M; IMPORT A; VAR a: A.T; BEGIN CASE a OF A.T: END END M. ### MODULE A; TYPE T* = POINTER TO RECORD END; END A.", 28, "+N",
+    "MODULE M; IMPORT N := A; VAR a: N.T; BEGIN CASE a OF N.T: END END M. ### MODULE A; TYPE T* = POINTER TO RECORD END; END A.");
+  try("MODULE M; IMPORT A; VAR a: A.T; BEGIN CASE a OF A.T: END END M. ### MODULE A; TYPE T* = POINTER TO RECORD END; END A.", 30, "+N",
+    "MODULE M; IMPORT A; VAR a: A.N; BEGIN CASE a OF A.N: END END M. ### MODULE A; TYPE N* = POINTER TO RECORD END; END A.");
+  try("MODULE M; IMPORT A; VAR a: A.T; BEGIN CASE a OF A.T: END END M. ### MODULE A; TYPE T* = POINTER TO RECORD END; END A.", 49, "+N",
+    "MODULE M; IMPORT N := A; VAR a: N.T; BEGIN CASE a OF N.T: END END M. ### MODULE A; TYPE T* = POINTER TO RECORD END; END A.");
+  (* The alias of an import, and an import without one. *)
+  try("MODULE M; IMPORT A := X.Y; VAR a: A.T; BEGIN a := A.b(A.T) END M.", 18, "B",
+    "MODULE M; IMPORT B := X.Y; VAR a: B.T; BEGIN a := B.b(B.T) END M.");
+  try("MODULE M; IMPORT X.Y; VAR a: Y.T; BEGIN a := Y.b(Y.T) END M.", 18, "New",
+    "MODULE M; IMPORT New := X.Y; VAR a: New.T; BEGIN a := New.b(New.T) END M.");
+  try("MODULE M; IMPORT X.Y; VAR a: Y.T; BEGIN a := Y.b(Y.T) END M.", 18, "a",
+    "11 0/1:18: there is another a in the same place");
+  try("MODULE M; IMPORT X, Y; VAR a: Y.T; PROCEDURE P; VAR X: INTEGER; BEGIN a := X END P; BEGIN a := Y.b(X.T) END M. ### MODULE Y; TYPE T* = INTEGER; VAR b*: T; END Y.", 21, "X",
+    "11 0/1:18: there is another X in the same place");
+  (* A foreign procedure keeps its name for the linker. *)
+  try("MODULE M; VAR a: INTEGER; EXTERN \"C\" PROCEDURE getpid(): INTEGER; BEGIN a := getpid() END M.", 48, "Id",
+    "MODULE M; VAR a: INTEGER; EXTERN \"C\" PROCEDURE Id(): INTEGER [\"getpid\"]; BEGIN a := Id() END M.");
+  try("MODULE M; VAR a: INTEGER; EXTERN \"C\" PROCEDURE getpid(): INTEGER [\"pid\"]; BEGIN a := getpid() END M.", 48, "Id",
+    "MODULE M; VAR a: INTEGER; EXTERN \"C\" PROCEDURE Id(): INTEGER [\"pid\"]; BEGIN a := Id() END M.");
+  try("MODULE M; EXTERN \"C\" PROCEDURE exit(a: INT32); BEGIN exit(1) END M.", 37, "b",
+    "MODULE M; EXTERN \"C\" PROCEDURE exit(b: INT32); BEGIN exit(1) END M.");
+  (* Fields. *)
+  try("MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.z END M.", 27, "w",
+    "MODULE M; TYPE R = RECORD w, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.w := x.w + e.z END M.");
+  try("MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.z END M.", 27, "y",
+    "11 0/1:27: there is another y in the same place");
+  try("MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.z END M.", 27, "z",
+    "11 0/1:61: there is another z in the same place");
+  try("MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.z END M.", 61, "x",
+    "11 0/1:61: there is another x in the same place");
+  try("MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) z: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.z END M.", 61, "e",
+    "MODULE M; TYPE R = RECORD x, y: INTEGER END; E = RECORD (R) e: INTEGER END; VAR e: E; x: R; BEGIN e.x := x.x + e.e END M.");
+  try("MODULE M; IMPORT A; TYPE E = RECORD (A.R) h: INTEGER END; VAR e: E; BEGIN e.h := e.s END M.", 43, "k",
+    "13 0/1:43: the record extends one from A, which may have a field k");
+  try("MODULE M; IMPORT A; TYPE E = RECORD (A.R) h: INTEGER END; VAR e: E; BEGIN e.h := e.s END M. ### MODULE A; TYPE R* = RECORD k, s*: INTEGER END; END A.", 43, "k",
+    "MODULE M; IMPORT A; TYPE E = RECORD (A.R) k: INTEGER END; VAR e: E; BEGIN e.k := e.s END M. ### MODULE A; TYPE R* = RECORD k, s*: INTEGER END; END A.");
+  try("MODULE M; IMPORT A; TYPE E = RECORD (A.R) h: INTEGER END; VAR e: E; BEGIN e.h := e.s END M. ### MODULE A; TYPE R* = RECORD k, s*: INTEGER END; END A.", 43, "s",
+    "11 0/1:43: there is another s in the same place");
+  (* Comments, strings and hints stay. *)
+  try("MODULE M; (* a *) CONST a (* a *) = \"a\"; b = a; END M.", 25, "c",
+    "MODULE M; (* a *) CONST c (* a *) = \"a\"; b = c; END M.");
+  (* A second name for a procedure of a program, and names in blocks that share nothing. *)
+  try("MODULE M; PROCEDURE P; VAR x: INTEGER; BEGIN x := 1 END P; PROCEDURE Q; VAR y: INTEGER; BEGIN y := 1 END Q; END M.", 28, "y",
+    "MODULE M; PROCEDURE P; VAR y: INTEGER; BEGIN y := 1 END P; PROCEDURE Q; VAR y: INTEGER; BEGIN y := 1 END Q; END M.");
+  try("MODULE M; TYPE F = PROCEDURE (a, b: INTEGER); G = PROCEDURE (b: INTEGER); END M.", 31, "b",
+    "11 0/1:31: there is another b in the same place");
+  try("MODULE M; TYPE T = INTEGER; PROCEDURE P(a: T); BEGIN a := 1 END P; END M.", 41, "T",
+    "MODULE M; TYPE T = INTEGER; PROCEDURE P(T: T); BEGIN T := 1 END P; END M.");
+  try("MODULE M; TYPE T = INTEGER; PROCEDURE P(a: T); VAR b: T; BEGIN b := a END P; END M.", 41, "T",
+    "12 0/1:55: this name would mean another declaration")
+END Renamings;
+
+END Cases.

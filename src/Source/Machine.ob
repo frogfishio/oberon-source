@@ -1,0 +1,279 @@
+MODULE Source;
+(* What a parse keeps while it runs: the tables as they grow, and the things
+   that are open. There is no recursion. The stack is a chain of blocks, so that
+   the memory is the only end of it. *)
+IMPORT T := Source.Tokens, Managed := Bytes.Managed;
+
+CONST
+  BlockSize = 4096;   (* LIMITS.md#blocks *)
+  StackStep = 256;   (* LIMITS.md#blocks *)
+
+TYPE
+  (* A table that is written from the front to the back. *)
+  Table = RECORD data: BYTES; block: ARRAY BlockSize OF BYTE; used: INTEGER END;
+
+  (* Something that is open. A rule knows what comes at each step of it. *)
+  Frame = RECORD
+    rule, step: INTEGER;
+    kind: INTEGER;        (* Of its node. None: it leaves only the node inside it. *)
+    start: INTEGER;       (* Its first token. *)
+    first: INTEGER;       (* Its first child. *)
+    resume: INTEGER;      (* The token to look for after a mistake inside, or End: then it ends too. *)
+    ending: INTEGER;      (* The token that must follow the statements, for the message. *)
+    state: INTEGER;       (* What the rule wants to remember. *)
+    nameAt, nameSize: INTEGER;   (* The bytes of its name. *)
+    broken: BOOLEAN
+  END;
+
+  Stack = POINTER TO StackRecord;
+  StackRecord = RECORD frames: ARRAY StackStep OF Frame; below: Stack END;
+
+  Parser = RECORD
+    scanner: T.Scanner; token: T.Token;      (* The next token that counts. *)
+    version: INTEGER;
+    index, last: INTEGER;                    (* The number of that token, and of the one before it that counts. *)
+    count, nodes: INTEGER;
+    tokens, tree, places, mistakes: Table; mistakeCount, placeCount: INTEGER;
+    now: Frame; stack, spare: Stack; used: INTEGER; depth, maxDepth: INTEGER;
+    status: INTEGER;
+    silent: INTEGER;                         (* No other mistake at this token. *)
+    quoted: T.Token;                         (* The last quoted literal. *)
+    literal: BOOLEAN;                        (* A quoted literal ends where the next token starts. *)
+    path, name: BYTES;                       (* The last path that was read, and that of the module. *)
+    moduleAt, pathAt, pathSize, pathToken: INTEGER;    (* Its first name. *)
+    level: INTEGER;                          (* Procedures around this place. *)
+    taken: INTEGER;                          (* Tokens that count and were taken. *)
+    fieldAt, callAt: INTEGER;                (* taken behind the last selector .name, and the last arguments. *)
+    finalAt: INTEGER;                        (* taken behind the last arguments that are no type guard: nothing can be assigned to a call. *)
+    repeats: INTEGER;                        (* Open REPEATs. *)
+    isFunction: BOOLEAN;                     (* The last signature has a result. *)
+    ownerAt, ownerSize: INTEGER;             (* The name of the procedure or module around this place. *)
+    closing: BOOLEAN;                        (* That name stands here, so an END before it was missing. *)
+    runEnd, runLeads: INTEGER                (* The end of the hints that were looked over, and the token behind them. *)
+  END;
+
+(* ---- Tables ---- *)
+
+(* This adds to the bytes of the table where they are, because there is only one reference to them. With a
+   second one, even one that is not used any more (a copy of the record, or of data to look at it), every block
+   copies the whole table, and the work grows with the square. The test Growth would notice it. *)
+PROCEDURE Flush(VAR t: Table);
+VAR rest: BYTES;
+BEGIN
+  IF t.used = BlockSize THEN t.data := t.data + BYTES(t.block)
+  ELSIF t.used > 0 THEN ASSERT(Managed.Freeze(t.block, t.used, rest) = Managed.Ok); t.data := t.data + rest END;
+  t.used := 0
+END Flush;
+
+PROCEDURE Put1(VAR t: Table; value: INTEGER);
+BEGIN
+  IF t.used = BlockSize THEN Flush(t) END;
+  t.block[t.used] := value; INC(t.used)
+END Put1;
+
+PROCEDURE Put4(VAR t: Table; value: INTEGER);
+VAR used: INTEGER;
+BEGIN
+  used := t.used;
+  IF used + 4 <= BlockSize THEN
+    t.block[used] := value MOD 256; t.block[used + 1] := value DIV 256 MOD 256;
+    t.block[used + 2] := value DIV 65536 MOD 256; t.block[used + 3] := value DIV 16777216 MOD 256; t.used := used + 4
+  ELSE Put1(t, value MOD 256); Put1(t, value DIV 256 MOD 256); Put1(t, value DIV 65536 MOD 256); Put1(t, value DIV 16777216 MOD 256)
+  END
+END Put4;
+
+(* ---- Mistakes ---- *)
+
+PROCEDURE Note(VAR p: Parser; code, start, end, wanted, token: INTEGER);
+BEGIN
+  Put1(p.mistakes, code - FirstMistake); Put4(p.mistakes, start); Put4(p.mistakes, end); Put4(p.mistakes, wanted); Put4(p.mistakes, token);
+  INC(p.mistakeCount); p.silent := p.index
+END Note;
+
+(* A mistake at the next token. One is enough for each token. *)
+PROCEDURE Report(VAR p: Parser; code, wanted: INTEGER);
+BEGIN
+  IF p.silent # p.index THEN Note(p, code, p.token.start, p.token.start + p.token.count, wanted, p.index) END;
+  p.now.broken := TRUE
+END Report;
+
+(* ---- Tokens ---- *)
+
+PROCEDURE PartOf(data: BYTES; start, count: INTEGER): BYTES;
+VAR t: Table; i: INTEGER;
+BEGIN
+  t.used := 0; FOR i := start TO start + count - 1 DO Put1(t, data[i]) END; Flush(t)
+RETURN Take(t.data)
+END PartOf;
+
+PROCEDURE CheckTag(VAR p: Parser; text: BYTES);
+VAR tag: BYTES; base, error, at, end: INTEGER;
+BEGIN
+  IF p.literal & (p.token.count > 2) THEN   (* LIMITS.md#small-steps *)
+    tag := PartOf(text, p.token.start + 2, p.token.count - 2); base := 0;
+    IF tag = BYTES("hex"::bytes) THEN base := 16 ELSIF tag = BYTES("base64"::bytes) THEN base := 64 END;
+    IF (base > 0) & (p.version # Version12) THEN
+      IF p.quoted.error = T.Ok THEN
+        error := CheckEncoded(text, p.quoted.start, p.quoted.count, p.quoted.kind = T.Block, base = 64, at);
+        end := at + 1; WHILE (end < LEN(text)) & (text[end] DIV 64 = 2) DO INC(end) END;
+        IF error # T.Ok THEN Note(p, error, at, end, base, p.last) END
+      END
+    ELSIF (tag # BYTES("raw"::bytes)) & (tag # BYTES("utf8"::bytes)) & (tag # BYTES("bytes"::bytes)) & (tag # BYTES("cstr"::bytes)) THEN
+      Note(p, UnknownTag, p.token.start + 2, p.token.start + p.token.count, 0, p.index)
+    END
+  END
+END CheckTag;
+
+(* Go on to the next token that counts. Blanks, comments and characters that are no token are only kept. *)
+PROCEDURE Advance(VAR p: Parser; text: BYTES);
+VAR more, touching, bad: BOOLEAN;
+BEGIN
+  p.last := p.index; INC(p.taken); touching := TRUE; bad := FALSE;
+  p.literal := (p.token.kind = T.String) OR (p.token.kind = T.Block); IF p.literal THEN p.quoted := p.token END;
+  REPEAT
+    more := T.Next(p.scanner, p.token); p.index := p.count;
+    IF more THEN
+      IF p.count MOD PlaceStep = 0 THEN
+        Put4(p.places, p.token.start); Put4(p.places, p.token.place.line); Put4(p.places, p.token.place.column); INC(p.placeCount)
+      END;
+      Put1(p.tokens, p.token.kind); Put4(p.tokens, p.token.start); INC(p.count);
+      IF p.token.error # T.Ok THEN
+        Note(p, p.token.error, p.token.errorAt, p.token.start + p.token.count, 0, p.index);
+        bad := bad OR (p.token.kind = T.Bad)
+      END;
+      more := T.IsAside(p.token.kind) OR (p.token.kind = T.Bad); touching := touching & ~more
+    END
+  UNTIL ~more;
+  IF bad THEN p.silent := p.index END;     (* What follows is most likely wrong because of it. *)
+  p.literal := p.literal & touching;
+  IF p.token.kind = T.Tag THEN CheckTag(p, text) END
+END Advance;
+
+(* The token behind the next one, looked at but not taken. *)
+PROCEDURE Peek(VAR p: Parser): INTEGER;
+VAR s: T.Scanner; t: T.Token;
+BEGIN
+  s := p.scanner; WHILE T.Next(s, t) & (T.IsAside(t.kind) OR (t.kind = T.Bad)) DO END
+RETURN t.kind
+END Peek;
+
+(* The token behind a run of hints that starts here. A run is looked over once. *)
+PROCEDURE BehindHints(VAR p: Parser): INTEGER;
+VAR s: T.Scanner; t: T.Token; depth: INTEGER; done: BOOLEAN;
+BEGIN
+  IF p.token.start >= p.runEnd THEN
+    s := p.scanner; t := p.token; done := FALSE; depth := 0;
+    REPEAT
+      IF (t.kind = T.LeftParenthesis) OR (t.kind = T.LeftBracket) OR (t.kind = T.LeftBrace) THEN INC(depth)
+      ELSIF (t.kind = T.RightParenthesis) OR (t.kind = T.RightBracket) OR (t.kind = T.RightBrace) THEN DEC(depth); done := depth < 0
+      ELSIF (depth = 0) & (t.kind # T.Hint) & (t.kind # T.Bad) & ~T.IsAside(t.kind) THEN done := TRUE END;
+      IF ~done THEN done := ~T.Next(s, t) END
+    UNTIL done;
+    p.runEnd := t.start; p.runLeads := t.kind; IF t.kind = T.End THEN p.runEnd := MaxBytes + 1 END
+  END
+RETURN p.runLeads
+END BehindHints;
+
+(* ---- Open things and their nodes ---- *)
+
+(* Open a rule inside the present one. *)
+PROCEDURE Open(VAR p: Parser; rule, kind: INTEGER);
+VAR s: Stack;
+BEGIN
+  IF p.used = StackStep THEN
+    s := p.spare; p.spare := NIL; IF s = NIL THEN NEW(s) END;
+    IF s = NIL THEN p.status := NoSpace ELSE s.below := p.stack; p.stack := s; p.used := 0 END
+  END;
+  IF p.depth >= p.maxDepth THEN p.status := TooDeep END;
+  IF p.status = Ok THEN
+    p.stack.frames[p.used] := p.now; INC(p.used); INC(p.depth);
+    p.now.rule := rule; p.now.step := 0; p.now.kind := kind; p.now.start := p.index; p.now.first := Nothing;
+    p.now.resume := T.End; p.now.ending := T.EndWord; p.now.state := 0; p.now.nameAt := 0; p.now.nameSize := 0; p.now.broken := FALSE
+  END
+END Open;
+
+PROCEDURE AddNode(VAR p: Parser; kind, start, last, first: INTEGER; broken: BOOLEAN);
+BEGIN
+  IF p.nodes = Nothing THEN p.status := TooLarge END;
+  IF broken THEN INC(kind, Broken) END;
+  Put1(p.tree, kind); Put4(p.tree, start); Put4(p.tree, last); Put4(p.tree, first); INC(p.nodes);
+  IF p.now.first = Nothing THEN p.now.first := p.nodes - 1 END
+END AddNode;
+
+(* Forget the present rule. *)
+PROCEDURE Drop(VAR p: Parser);
+VAR s: Stack;
+BEGIN
+  IF p.used = 0 THEN s := p.stack; p.stack := s.below; p.used := StackStep; FREE(p.spare); p.spare := s END;
+  DEC(p.used); DEC(p.depth); p.now := p.stack.frames[p.used]
+END Drop;
+
+(* End the present rule. Without tokens it leaves no node. *)
+PROCEDURE Close(VAR p: Parser);
+VAR f: Frame;
+BEGIN
+  f := p.now; Drop(p);
+  IF (f.kind # None) & (p.last >= f.start) & (p.last # Nothing) THEN AddNode(p, f.kind, f.start, p.last, f.first, f.broken)
+  ELSE
+    p.now.broken := p.now.broken OR f.broken;
+    IF p.now.first = Nothing THEN p.now.first := f.first END
+  END
+END Close;
+
+(* A node that is one token, which is taken. *)
+PROCEDURE Leaf(VAR p: Parser; text: BYTES; kind: INTEGER);
+BEGIN Advance(p, text); AddNode(p, kind, p.last, p.last, Nothing, FALSE)
+END Leaf;
+
+(* ---- After a mistake ---- *)
+
+(* Tokens that no search goes past: they start or end something larger. *)
+PROCEDURE IsStop(kind: INTEGER): BOOLEAN;
+VAR stop: BOOLEAN;
+BEGIN
+  CASE kind OF
+    T.End, T.Semicolon, T.Bar, T.Begin, T.Case, T.Const, T.Defer, T.Else, T.Elsif, T.EndWord, T.Extern, T.For, T.Hint, T.If, T.Import,
+    T.Module, T.Procedure, T.Repeat, T.Return, T.Type, T.Until, T.Var, T.While: stop := TRUE
+  ELSE stop := FALSE
+  END
+RETURN stop
+END IsStop;
+
+(* Take tokens into an Error up to one that is looked for, or a stop. *)
+PROCEDURE SkipTo(VAR p: Parser; text: BYTES; wanted: INTEGER);
+VAR start: INTEGER;
+BEGIN
+  start := p.index;
+  WHILE (p.token.kind # wanted) & ~IsStop(p.token.kind) DO Advance(p, text) END;
+  IF p.index # start THEN AddNode(p, Error, start, p.last, Nothing, FALSE) END;
+  p.silent := p.index
+END SkipTo;
+
+(* One token that fits nowhere. *)
+PROCEDURE SkipOne(VAR p: Parser; text: BYTES);
+BEGIN Leaf(p, text, Error); p.silent := p.index
+END SkipOne;
+
+(* A mistake that the present rule cannot go on from. End what is open up to a rule that can. *)
+PROCEDURE Fail(VAR p: Parser; text: BYTES; code, wanted: INTEGER);
+BEGIN
+  Report(p, code, wanted);
+  WHILE p.now.resume = T.End DO p.now.broken := TRUE; Close(p) END;
+  SkipTo(p, text, p.now.resume)
+END Fail;
+
+(* Take a token that must be here. Without it, look for it. TRUE if the rule goes on in any case. *)
+PROCEDURE Need(VAR p: Parser; text: BYTES; wanted: INTEGER): BOOLEAN;
+VAR fine: BOOLEAN;
+BEGIN
+  fine := TRUE;
+  IF p.token.kind = wanted THEN Advance(p, text)
+  ELSIF p.now.resume = T.End THEN Fail(p, text, Expected, wanted); fine := FALSE
+  ELSE
+    Report(p, Expected, wanted); SkipTo(p, text, wanted);
+    IF p.token.kind = wanted THEN Advance(p, text) END
+  END
+RETURN fine
+END Need;
+
+END Source.

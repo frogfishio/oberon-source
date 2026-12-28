@@ -1,0 +1,47 @@
+(* Gives every call of a procedure an argument more, behind the others: argument PROCEDURE TEXT FILE
+   With Log.Say and TRUE the call Log.Say(x) becomes Log.Say(x, TRUE), and Log.Say becomes Log.Say(TRUE). *)
+MODULE Main;
+IMPORT Source, Edit := Source.Edit, Process, Files := IO.Files, Console := IO.Console;
+
+CONST MaxFile = 100000000;      (* No source is as large, and a wrong path should not fill the memory. *)
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+(* The names with points at the start of what is called, such as Log.Say, and the last of their nodes. *)
+PROCEDURE NamesOf(called: Source.Node; VAR last: Source.Node): STRING;
+VAR part: Source.Node; name: STRING; more: BOOLEAN;
+BEGIN
+  last := called; name := ""; more := Source.First(called, part); IF ~more THEN name := Source.NameOf(called) END;
+  WHILE more & ((Source.Kind(part) = Source.Name) OR (Source.Kind(part) = Source.Field)) DO
+    IF name # "" THEN name := name + "." END; name := name + Source.NameOf(part); last := part; more := Source.Next(part)
+  END
+RETURN name
+END NamesOf;
+
+PROCEDURE Collect(VAR e: Edit.Edits; file: Source.File; procedure, text: STRING);
+VAR n, called, last, next, argument: Source.Node; w: Source.Walker;
+BEGIN
+  Source.Root(file, n); Source.Walk(n, w);
+  WHILE Source.Step(w, n) DO
+    IF (Source.Kind(n) = Source.Designator) & (NamesOf(n, last) = procedure) & Source.Next(last) & (Source.Kind(last) = Source.Arguments) THEN
+      IF Source.First(last, next) THEN REPEAT argument := next UNTIL ~Source.Next(next); Edit.After(e, argument, ", " + text) ELSE Edit.Replace(e, last, "(" + text + ")") END
+    ELSIF (Source.Kind(n) = Source.Call) & Source.First(n, called) & (NamesOf(called, last) = procedure) & ~Source.Next(last) THEN Edit.After(e, called, "(" + text + ")") END
+  END
+END Collect;
+
+PROCEDURE main(): INTEGER;
+VAR file: Source.File; e: Edit.Edits; procedure, more, path: STRING; text: BYTES; report: Files.Report; result: INTEGER;
+BEGIN
+  result := 1;
+  IF (Process.ArgumentCount() # 3) OR (Process.Argument(0, procedure) # Process.Ok) OR (Process.Argument(1, more) # Process.Ok) OR (Process.Argument(2, path) # Process.Ok) THEN
+    Print("usage: argument PROCEDURE TEXT FILE")
+  ELSIF Files.ReadAll(path, MaxFile, text, report) # 0 THEN Print("cannot read " + path)
+  ELSIF Source.Parse(text, file) > Source.Syntax THEN Print("no memory for " + path)
+  ELSE
+    Edit.Open(e, file); Collect(e, file, procedure, more);
+    IF Edit.Apply(e, file) # Edit.Ok THEN Print(Edit.Reason(e)) ELSIF Files.Replace(path, Source.Bytes(file), report) # 0 THEN Print("cannot write " + path) ELSE result := 0 END
+  END
+RETURN result END main;
+END Main.

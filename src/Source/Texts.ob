@@ -1,0 +1,480 @@
+MODULE Source;
+(* Texts, names and places. *)
+IMPORT T := Source.Tokens, Strings := Text, UTF8 := Text.UTF8, Parts := Bytes;
+
+TYPE
+  (** Goes through a node and everything in it: see Walk. *)
+  Walker* = RECORD node: Node; top: INTEGER; started, skip: BOOLEAN END;
+
+(* ---- Walking ---- *)
+
+(** Start to go through a node and everything in it, in the order of the text, each node before those inside it: see Step. *)
+PROCEDURE Walk*(n: Node; VAR w: Walker);
+BEGIN w.node := n; w.top := n.at; w.started := FALSE; w.skip := FALSE
+END Walk;
+
+(** The next node, and FALSE after the last one. The node of Walk itself is the first. *)
+PROCEDURE Step*(VAR w: Walker; VAR n: Node): BOOLEAN;
+VAR to, up: INTEGER;
+BEGIN
+  IF w.node.kind # None THEN
+    IF ~w.started THEN w.started := TRUE; n := w.node
+    ELSE
+      to := Nothing; IF ~w.skip THEN to := FirstChildOf(w.node.file, w.node.at) END;
+      up := w.node.at;
+      WHILE (to = Nothing) & (up # w.top) DO
+        to := NextOf(w.node.file, up); IF to = Nothing THEN up := ParentOf(w.node.file, up) END
+      END;
+      IF Go(w.node, to) THEN END; n := w.node
+    END;
+    w.skip := FALSE
+  ELSE n := w.node END
+RETURN n.kind # None
+END Step;
+
+(** Leave out what is inside the last node of Step. *)
+PROCEDURE Skip*(VAR w: Walker);
+BEGIN w.skip := TRUE
+END Skip;
+
+(* ---- Bytes and texts ---- *)
+
+(** The whole text of a file, as it was given to Parse. *)
+PROCEDURE Bytes*(f: File): BYTES;
+RETURN f.text
+END Bytes;
+
+(** The first byte of a node, or -1 for no node. Comments before and behind it are not inside. *)
+PROCEDURE Start*(n: Node): INTEGER;
+VAR at: INTEGER;
+BEGIN at := -1; IF n.kind # None THEN at := TokenStart(n.file, FirstTokenOf(n.file, n.at)) END
+RETURN at
+END Start;
+
+(** The number of bytes from the first to the last token of a node. *)
+PROCEDURE Count*(n: Node): INTEGER;
+VAR count: INTEGER;
+BEGIN
+  count := 0;
+  IF n.kind # None THEN count := TokenStart(n.file, LastTokenOf(n.file, n.at) + 1) - TokenStart(n.file, FirstTokenOf(n.file, n.at)) END
+RETURN count
+END Count;
+
+(* The same with the character FFFDX for each byte that is not UTF-8. *)
+PROCEDURE Mended(data: BYTES): STRING;
+VAR result: STRING; t: Table; window: ARRAY 4 OF BYTE; rest: Parts.Range; at, i, n, scalar: INTEGER;   (* LIMITS.md#bytes-of-a-character *)
+BEGIN
+  t.used := 0; at := 0;
+  WHILE at < LEN(data) DO
+    n := LEN(data) - at; IF n > 4 THEN n := 4 END; FOR i := 0 TO n - 1 DO window[i] := data[at + i] END; rest.start := 0; rest.count := n;   (* LIMITS.md#bytes-of-a-character *)
+    IF UTF8.Next(window, rest, scalar) = UTF8.Ok THEN DEC(n, rest.count); FOR i := 0 TO n - 1 DO Put1(t, window[i]) END; INC(at, n)
+    ELSE Put1(t, 0EFH); Put1(t, 0BFH); Put1(t, 0BDH); INC(at) END
+  END;
+  Flush(t); ASSERT(Strings.Decode(Take(t.data), result, at) = 0)
+RETURN result
+END Mended;
+
+PROCEDURE TextOf(f: File; start, count: INTEGER): STRING;
+VAR part: BYTES; result: STRING; at: INTEGER;
+BEGIN part := PartOf(f.text, start, count); IF Strings.Decode(part, result, at) # 0 THEN result := Mended(part) END
+RETURN result
+END TextOf;
+
+PROCEDURE TokenText(f: File; i: INTEGER): STRING;
+RETURN TextOf(f, TokenStart(f, i), TokenStart(f, i + 1) - TokenStart(f, i))
+END TokenText;
+
+(** What the file has between the first and the last token of a node, comments inside it too. A broken
+   node gives what there is of it. No node gives "". *)
+PROCEDURE Text*(n: Node): STRING;
+VAR result: STRING;
+BEGIN IF n.kind # None THEN result := TextOf(n.file, Start(n), Count(n)) END
+RETURN result
+END Text;
+
+(* The names from a token on with points between them, without blanks and comments. *)
+PROCEDURE PathText(f: File; i, last: INTEGER): STRING;
+VAR result: STRING;
+BEGIN
+  WHILE (i >= 0) & (i <= last) & ((TokenKind(f, i) = T.Name) OR (TokenKind(f, i) = T.Period)) DO
+    result := result + TokenText(f, i); i := Behind(f, i)
+  END
+RETURN result
+END PathText;
+
+(** The name of what a node declares or names: of a module and an import also with points, but of an import
+   without an alias only the last part, as it is used in the module. A list of variables has no name; its
+   Definitions have. "" for every node without a name, and if the name is missing in a broken one. *)
+PROCEDURE NameOf*(n: Node): STRING;
+VAR child: Node; result: STRING; i: INTEGER;
+BEGIN
+  CASE n.kind OF
+    Definition, Name: result := TokenText(n.file, FirstTokenOf(n.file, n.at))
+  | Path, Qualified: result := PathText(n.file, FirstTokenOf(n.file, n.at), LastTokenOf(n.file, n.at))
+  | Field:
+    i := LastTokenOf(n.file, n.at); IF TokenKind(n.file, i) = T.Name THEN result := TokenText(n.file, i) END
+  | Module, Constant, TypeDeclaration, Procedure, Foreign, HintField: IF Child(n, Naming, child) THEN result := NameOf(child) END
+  | Import:
+    IF Child(n, Naming, child) THEN result := NameOf(child)
+    ELSIF First(n, child) THEN i := LastTokenOf(n.file, n.at); IF TokenKind(n.file, i) = T.Name THEN result := TokenText(n.file, i) END END
+  | Hint: IF First(n, child) THEN result := NameOf(child) END
+  ELSE result := ""
+  END
+RETURN result
+END NameOf;
+
+(** Has the declaration an export mark? *)
+PROCEDURE IsExported*(n: Node): BOOLEAN;
+VAR child: Node; result: BOOLEAN;
+BEGIN
+  result := FALSE;
+  IF n.kind = Definition THEN result := TokenKind(n.file, LastTokenOf(n.file, n.at)) = T.Times
+  ELSIF (n.kind = Constant) OR (n.kind = TypeDeclaration) OR (n.kind = Procedure) OR (n.kind = Foreign) THEN
+    result := Child(n, Naming, child) & (TokenKind(child.file, LastTokenOf(child.file, child.at)) = T.Times)
+  END
+RETURN result
+END IsExported;
+
+(** Is it a list of parameters with VAR? *)
+PROCEDURE IsVariable*(n: Node): BOOLEAN;
+RETURN (n.kind = ParameterList) & (TokenKind(n.file, FirstTokenOf(n.file, n.at)) = T.Var)
+END IsVariable;
+
+(* ---- Places ---- *)
+
+(** The place of the character with a byte in it, as the compiler counts. For a byte behind the end it is the place of the end. *)
+PROCEDURE Place*(f: File; byte: INTEGER; VAR place: Position);
+VAR low, high, middle, at, b, line, column: INTEGER;
+BEGIN
+  IF byte > f.size THEN byte := f.size END;
+  (* The first byte of the character. *)
+  at := byte; WHILE (at > 0) & (at < f.size) & (byte - at < 3) & (f.text[at] DIV 64 = 2) DO DEC(at) END;   (* LIMITS.md#bytes-of-a-character *)
+  IF (at < f.size) & (at >= 0) THEN IF f.text[at] >= 192 THEN byte := at END END;
+  low := 0; high := f.places;
+  WHILE high - low > 1 DO
+    middle := (low + high) DIV 2; IF Read4(f.tables, f.placesAt + PlaceSize * middle) <= byte THEN low := middle ELSE high := middle END
+  END;
+  line := 1; column := 1; at := 0;
+  IF f.places > 0 THEN
+    at := Read4(f.tables, f.placesAt + PlaceSize * low); line := Read4(f.tables, f.placesAt + PlaceSize * low + 4);
+    column := Read4(f.tables, f.placesAt + PlaceSize * low + 8);
+    IF (at = 0) & (TokenKind(f, 0) = T.Mark) & (byte >= 3) THEN at := 3 END   (* LIMITS.md#bytes-of-a-character *)
+  END;
+  WHILE at < byte DO
+    b := f.text[at]; INC(at);
+    IF (b = 10) OR (b = 13) & ((at = f.size) OR (f.text[at] # 10)) THEN INC(line); column := 1
+    ELSIF (b # 13) & (b DIV 64 # 2) THEN INC(column) END
+  END;
+  place.line := line; place.column := column
+END Place;
+
+(** The first byte of the character at a place, LEN(Bytes(f)) for the end of the text, and -1 for a place that the text does
+   not have, such as one behind the end of its line. A line break is a character too, the last one of its line. *)
+PROCEDURE ByteAt*(f: File; place: Position): INTEGER;
+VAR low, high, middle, at, line, column, b: INTEGER;
+BEGIN
+  low := 0; high := f.places;
+  WHILE high - low > 1 DO
+    middle := (low + high) DIV 2; at := f.placesAt + PlaceSize * middle; line := Read4(f.tables, at + 4);
+    IF (line < place.line) OR (line = place.line) & (Read4(f.tables, at + 8) <= place.column) THEN low := middle ELSE high := middle END
+  END;
+  at := 0; line := 1; column := 1;
+  IF f.places > 0 THEN
+    b := f.placesAt + PlaceSize * low; at := Read4(f.tables, b); line := Read4(f.tables, b + 4); column := Read4(f.tables, b + 8);
+    IF (at = 0) & (TokenKind(f, 0) = T.Mark) THEN at := 3 END
+  END;
+  WHILE (at < f.size) & ((line < place.line) OR (line = place.line) & (column < place.column)) DO
+    b := f.text[at]; INC(at);
+    IF (b = 10) OR (b = 13) & ((at = f.size) OR (f.text[at] # 10)) THEN INC(line); column := 1
+    ELSIF (b # 13) & (b DIV 64 # 2) THEN INC(column); WHILE (at < f.size) & (f.text[at] DIV 64 = 2) DO INC(at) END END
+  END;
+  IF (line # place.line) OR (column # place.column) THEN at := -1 END
+RETURN at
+END ByteAt;
+
+(** A place as the compiler writes it, for example 12:5. *)
+PROCEDURE PlaceText*(place: Position): STRING;
+RETURN Strings.FromInt(place.line) + ":" + Strings.FromInt(place.column)
+END PlaceText;
+
+(* The first node in the table that does not end before a token. If one ends there it is the smallest of them. *)
+PROCEDURE Reaching(f: File; token: INTEGER): INTEGER;
+VAR low, high, middle: INTEGER;
+BEGIN
+  (* The last tokens of the nodes never go back in the table. *)
+  low := 0; high := f.nodes - 1;
+  WHILE low < high DO middle := (low + high) DIV 2; IF LastTokenOf(f, middle) >= token THEN high := middle ELSE low := middle + 1 END END
+RETURN low
+END Reaching;
+
+(* The smallest node with a token between its first and its last. The time grows with the depth. *)
+PROCEDURE Over(f: File; token: INTEGER): INTEGER;
+VAR node: INTEGER;
+BEGIN
+  node := Reaching(f, token); WHILE (node # Nothing) & ((FirstTokenOf(f, node) > token) OR (LastTokenOf(f, node) < token)) DO node := ParentOf(f, node) END
+RETURN node
+END Over;
+
+(** The smallest node around a byte. For a blank or a comment it is the node that has them between its parts: Owner tells to
+   which one a comment belongs. FALSE, with no node, before the first word of the module and behind its last point. *)
+PROCEDURE NodeAt*(f: File; byte: INTEGER; VAR n: Node): BOOLEAN;
+VAR to: INTEGER;
+BEGIN
+  Root(f, n); to := Nothing;
+  IF (byte >= 0) & (byte < f.size) THEN to := Over(f, TokenAt(f, byte)) END
+RETURN Go(n, to)
+END NodeAt;
+
+(** The smallest node at a line and a column, by the same rules. On a name, at any of its characters, it is that name.
+   FALSE also for a place that the text does not have, and for the end of the text. *)
+PROCEDURE NodeAtPlace*(f: File; place: Position; VAR n: Node): BOOLEAN;
+RETURN NodeAt(f, ByteAt(f, place), n)
+END NodeAtPlace;
+
+(** How many tokens a file has, blanks and comments too. *)
+PROCEDURE TokenCount*(f: File): INTEGER;
+RETURN f.tokens
+END TokenCount;
+
+(** A token by its number, from 0. Its error is not given: see GetMistake. *)
+PROCEDURE GetToken*(f: File; number: INTEGER; VAR t: T.Token);
+BEGIN
+  ASSERT((number >= 0) & (number < f.tokens));
+  t.kind := TokenKind(f, number); t.start := TokenStart(f, number); t.count := TokenStart(f, number + 1) - t.start;
+  Place(f, t.start, t.place); t.error := T.Ok; t.errorAt := -1; t.errorPlace.line := -1; t.errorPlace.column := -1
+END GetToken;
+
+(** The kind of a token, and StartOfToken its first byte: quicker than GetToken, which gives its place too. Behind the last one the
+   kind is End, and the byte is the end of the text. *)
+PROCEDURE KindOfToken*(f: File; number: INTEGER): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  ASSERT((number >= 0) & (number <= f.tokens)); IF number < f.tokens THEN kind := TokenKind(f, number) ELSE kind := T.End END
+RETURN kind
+END KindOfToken;
+
+(** The first byte of a token. *)
+PROCEDURE StartOfToken*(f: File; number: INTEGER): INTEGER;
+BEGIN ASSERT((number >= 0) & (number <= f.tokens))
+RETURN TokenStart(f, number)
+END StartOfToken;
+
+(** The number of the first token of a node, or -1. *)
+PROCEDURE FirstToken*(n: Node): INTEGER;
+VAR i: INTEGER;
+BEGIN i := -1; IF n.kind # None THEN i := FirstTokenOf(n.file, n.at) END
+RETURN i
+END FirstToken;
+
+(** The number of the last token of a node, or -1. *)
+PROCEDURE LastToken*(n: Node): INTEGER;
+VAR i: INTEGER;
+BEGIN i := -1; IF n.kind # None THEN i := LastTokenOf(n.file, n.at) END
+RETURN i
+END LastToken;
+
+(** Every node has a number from 0, each one after all that are inside it and before it. So a table can say something
+   about the nodes of a file. *)
+PROCEDURE NodeCount*(f: File): INTEGER;
+RETURN f.nodes
+END NodeCount;
+
+(** The number of a node, or -1. *)
+PROCEDURE Number*(n: Node): INTEGER;
+VAR number: INTEGER;
+BEGIN number := -1; IF n.kind # None THEN number := n.at END
+RETURN number
+END Number;
+
+(** The node with a number from 0 to NodeCount - 1. *)
+PROCEDURE GetNode*(f: File; number: INTEGER; VAR n: Node);
+BEGIN ASSERT((number >= 0) & (number < f.nodes)); n.file := f; n.at := number; n.kind := KindOf(f, number)
+END GetNode;
+
+(** What the node with a number is, in numbers alone: see Facts. *)
+PROCEDURE GetFacts*(f: File; number: INTEGER; VAR facts: Facts);
+BEGIN
+  ASSERT((number >= 0) & (number < f.nodes)); facts.kind := KindOf(f, number); facts.role := RoleOf(f, number); facts.operator := OperatorOf(f, number);
+  facts.first := FirstTokenOf(f, number); facts.last := LastTokenOf(f, number)
+END GetFacts;
+
+(** Is it a node of this file? One of another file with the same text is just as good. It compares the size, the number of
+   tokens and nodes, and a check number of 42 bits, not the text. That finds a program that mixes up its files. It is no
+   protection from somebody who makes a second text to look like the first. *)
+PROCEDURE IsOf*(n: Node; f: File): BOOLEAN;
+RETURN (n.kind # None) & (n.file.size = f.size) & (n.file.print = f.print) & (n.file.nodes = f.nodes) & (n.file.tokens = f.tokens)
+END IsOf;
+
+(** The limits that a file was read with. *)
+PROCEDURE GetLimits*(f: File; VAR limits: Limits);
+BEGIN limits := f.limits
+END GetLimits;
+
+(** The word for a kind of node, for messages and tests. *)
+PROCEDURE KindName*(kind: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE kind OF
+    Error: s := "Error"
+  | Module: s := "Module"
+  | Path: s := "Path"
+  | Imports: s := "Imports"
+  | Import: s := "Import"
+  | Constants: s := "Constants"
+  | Constant: s := "Constant"
+  | Types: s := "Types"
+  | TypeDeclaration: s := "TypeDeclaration"
+  | Variables: s := "Variables"
+  | VariableList: s := "VariableList"
+  | Definition: s := "Definition"
+  | Procedure: s := "Procedure"
+  | Foreign: s := "Foreign"
+  | Signature: s := "Signature"
+  | ParameterList: s := "ParameterList"
+  | Name: s := "Name"
+  | Qualified: s := "Qualified"
+  | ArrayType: s := "ArrayType"
+  | OpenArray: s := "OpenArray"
+  | RecordType: s := "RecordType"
+  | FieldList: s := "FieldList"
+  | PointerType: s := "PointerType"
+  | ProcedureType: s := "ProcedureType"
+  | Statements: s := "Statements"
+  | Assignment: s := "Assignment"
+  | Call: s := "Call"
+  | Defer: s := "Defer"
+  | If: s := "If"
+  | While: s := "While"
+  | Branch: s := "Branch"
+  | Else: s := "Else"
+  | Case: s := "Case"
+  | Arm: s := "Arm"
+  | Repeat: s := "Repeat"
+  | For: s := "For"
+  | Integer: s := "Integer"
+  | Real: s := "Real"
+  | Character: s := "Character"
+  | String: s := "String"
+  | Nil: s := "Nil"
+  | Boolean: s := "Boolean"
+  | Set: s := "Set"
+  | Range: s := "Range"
+  | Group: s := "Group"
+  | Not: s := "Not"
+  | Sign: s := "Sign"
+  | Product: s := "Product"
+  | Sum: s := "Sum"
+  | Relation: s := "Relation"
+  | TypeTest: s := "TypeTest"
+  | Designator: s := "Designator"
+  | Field: s := "Field"
+  | Index: s := "Index"
+  | Dereference: s := "Dereference"
+  | Arguments: s := "Arguments"
+  | Hint: s := "Hint"
+  | HintField: s := "HintField"
+  | HintList: s := "HintList"
+  | HintRecord: s := "HintRecord"
+  ELSE s := ""
+  END
+RETURN s
+END KindName;
+
+(* ---- Mistakes ---- *)
+
+(* A character as the compiler shows it: those that cannot be seen as numbers. *)
+PROCEDURE Visible(text: STRING): STRING;
+VAR scalar: INTEGER; result: STRING; ch: CHAR;
+BEGIN
+  result := text;
+  IF Strings.CharAt(text, 0, ch) THEN
+    scalar := ORD(ch);
+    IF text = "\t" THEN result := "\\t" ELSIF text = "\'" THEN result := "\\\'"
+    ELSIF (scalar < 32) OR (scalar >= 127) & (scalar <= 160) OR (scalar = 173) OR (scalar >= 2000H) & (scalar <= 200FH) OR
+      (scalar >= 2028H) & (scalar <= 202FH) OR (scalar >= 205FH) & (scalar <= 206FH) OR (scalar = 3000H) OR (scalar = 0FEFFH)
+    THEN result := "\\u{" + Strings.FromIntBase(scalar, 16) + "}" END
+  END
+RETURN result
+END Visible;
+
+(** How many mistakes the file has. *)
+PROCEDURE MistakeCount*(f: File): INTEGER;
+RETURN f.mistakes
+END MistakeCount;
+
+(** A mistake by its number, from 0, in the order of the text. *)
+PROCEDURE GetMistake*(f: File; number: INTEGER; VAR m: Mistake);
+VAR at, token: INTEGER;
+BEGIN
+  ASSERT((number >= 0) & (number < f.mistakes)); at := f.mistakesAt + MistakeSize * number;
+  m.code := FirstMistake + f.tables[at]; m.start := Read4(f.tables, at + 1); m.count := Read4(f.tables, at + 5) - m.start;
+  m.wanted := Read4(f.tables, at + 9); token := Read4(f.tables, at + 13); m.name := "";
+  Place(f, m.start, m.place);
+  IF m.code = WrongClosing THEN IF m.wanted > 0 THEN m.name := PathText(f, TokenAt(f, m.wanted), f.tokens) END; m.wanted := 0 END;
+  IF m.code = T.BadUTF8 THEN m.found := Strings.UpperASCII(Strings.FromIntBase(f.text[m.start], 16)) ELSIF (token < f.tokens) & (TokenKind(f, token) = T.Tag) & (m.code = Expected) THEN m.found := "::" ELSE m.found := TextOf(f, m.start, m.count) END
+END GetMistake;
+
+(* A token as the compiler puts it between quotes. *)
+(* It stays as it is if it would become too large for Text. *)
+PROCEDURE Escaped(text: STRING): STRING;
+VAR a, b, c: STRING;
+BEGIN
+  IF ~Strings.Replace(text, "\\", "\\\\", a) THEN a := text END; IF ~Strings.Replace(a, "\"", "\\\"", b) THEN b := a END;
+  IF ~Strings.Replace(b, "\n", "\\n", c) THEN c := b END
+RETURN c
+END Escaped;
+
+(** A sentence without the place, mostly in the words of the compiler. *)
+PROCEDURE Explain*(m: Mistake): STRING;
+VAR s: STRING; showFound: BOOLEAN;
+BEGIN
+  showFound := FALSE;
+  CASE m.code OF
+    Ok: s := ""
+  | Expected: s := "expected " + T.Spelling(m.wanted); showFound := TRUE
+  | WrongClosing: s := "expected " + m.name; IF m.name = "" THEN s := "expected the name of the start" END; showFound := TRUE
+  | ExpectedName: s := "expected identifier"
+  | ExpectedModuleName: s := "expected module name"
+  | ExpectedExpression: s := "expected expression"; showFound := TRUE
+  | ExpectedType: s := "expected type name"
+  | ExpectedStatement: s := "expected assignment or procedure call"
+  | ExpectedCall: s := "expected a procedure call"
+  | ExpectedVariable: s := "FOR requires a variable name"
+  | ExpectedBecomes: IF m.wanted = 1 THEN s := "FOR requires a variable name followed by :=" ELSE s := "expected :="; showFound := TRUE END
+  | ExpectedLabel: s := "expected a CASE literal or named constant"
+  | ExpectedAfterLabel: s := "expected '..', ',' or ':' after CASE label"
+  | ExpectedField: s := "expected field name"; IF m.wanted = 1 THEN s := s + " after ;" END
+  | ExpectedParameter: s := "expected a unique parameter name"
+  | ExpectedString: s := "expected foreign string"
+  | ExpectedHintName: s := "expected name in @hint"
+  | ExpectedHintData: s := "expected data after separator"
+  | ExpectedHinted: s := "expected PROCEDURE after declaration hint"
+  | ExpectedEnd: s := "expected end of source"
+  | OpenArrayHere: s := "open arrays require a formal parameter"
+  | ForeignInside: s := "EXTERN declarations are allowed only at module level"
+  | ExportInside: s := "a local declaration cannot be exported, including a field of a local record"
+  | UnknownTag: s := "unknown literal tag ::" + m.found
+  | LooseTag: s := "tag must touch the literal"
+  | EmptyTag: s := "space after ::"
+  | BadDigit: s := "invalid character '" + Visible(m.found) + "' in "
+  | EdgeBlank: s := "space or line break at the edge of "
+  | HasBackslash: s := "backslash in "
+  | OneDigit: s := "byte with only one digit in "
+  | OpenGroup: s := "incomplete group of four characters in "
+  | BadPadding: s := "misplaced padding in "
+  | BehindPadding: s := "character after padding in "
+  | LooseBits: s := "non-zero unused bits in "
+  | TaggedForeign: s := "foreign convention and link name must be untagged"
+  | T.BadCharacter: s := "invalid character '" + Visible(m.found) + "'"
+  | T.BadUTF8: s := "source is not UTF-8: invalid byte sequence " + m.found
+  ELSE s := T.Describe(m.code)
+  END;
+  IF (m.code >= BadDigit) & (m.code <= LooseBits) THEN
+    IF m.wanted = 16 THEN s := s + "hex literal" ELSE s := s + "base64 literal" END;
+    IF m.code = HasBackslash THEN s := s + ", which has no escapes" END
+  END;
+  IF showFound THEN s := s + ", found \"" + Escaped(m.found) + "\"" END
+RETURN s
+END Explain;
+
+END Source.

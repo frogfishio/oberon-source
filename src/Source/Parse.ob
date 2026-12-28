@@ -1,0 +1,141 @@
+MODULE Source;
+(* Run the rules over a text, and put the tables of the file together. *)
+IMPORT T := Source.Tokens;
+
+CONST PrintPrime = 4398046511093;     (* The largest below 2 ^ 42, so that no product is too large. *)
+
+PROCEDURE StepOn(VAR p: Parser; text: BYTES);
+BEGIN
+  CASE p.now.rule OF
+    ModuleRule: ModuleStep(p, text)
+  | PathRule: PathStep(p, text)
+  | ImportsRule: ImportsStep(p, text)
+  | ImportRule: ImportStep(p, text)
+  | SectionRule: SectionStep(p, text)
+  | ConstantRule: ConstantStep(p, text)
+  | TypeRule: TypeStep(p, text)
+  | ListRule: ListStep(p, text)
+  | ProcedureRule: ProcedureStep(p, text)
+  | ForeignRule: ForeignStep(p, text)
+  | SignatureRule: SignatureStep(p, text)
+  | TypeOfRule: TypeOfStep(p)
+  | ArrayRule: ArrayStep(p, text)
+  | OpenArrayRule: OpenArrayStep(p, text)
+  | RecordRule: RecordStep(p, text)
+  | PointerRule: PointerStep(p, text)
+  | ProcedureTypeRule: ProcedureTypeStep(p, text)
+  | QualifiedRule: QualifiedStep(p, text)
+  | StatementsRule: StatementsStep(p, text)
+  | ActionRule: ActionStep(p, text)
+  | DeferRule: DeferStep(p, text)
+  | ChoiceRule: ChoiceStep(p, text)
+  | BranchRule: BranchStep(p, text)
+  | ElseRule: ElseStep(p, text)
+  | CaseRule: CaseStep(p, text)
+  | ArmRule: ArmStep(p, text)
+  | RepeatRule: RepeatStep(p, text)
+  | ForRule: ForStep(p, text)
+  | LabelRule: LabelStep(p, text)
+  | ExpressionRule: ExpressionStep(p, text)
+  | SumRule: SumStep(p, text)
+  | SignRule: SignStep(p, text)
+  | ProductRule: ProductStep(p, text)
+  | FactorRule: FactorStep(p, text)
+  | NotRule: NotStep(p, text)
+  | GroupRule: GroupStep(p, text)
+  | SetRule: SetStep(p, text)
+  | ElementRule: ElementStep(p, text)
+  | IndexRule: IndexStep(p, text)
+  | ArgumentsRule: ArgumentsStep(p, text)
+  | HintRule: HintStep(p, text)
+  | HintFieldRule: HintFieldStep(p, text)
+  | HintDataRule: HintDataStep(p, text)
+  | HintListRule: HintListStep(p, text)
+  | HintRecordRule: HintRecordStep(p, text)
+  | ReturnRule: ReturnStep(p, text)
+  END
+END StepOn;
+
+(* A node is written before its parent and before the siblings behind it, so
+   their numbers are known only now. Going back from the last node, each one
+   comes after its parent and after its next sibling. *)
+PROCEDURE Link(VAR p: Parser; tree: BYTES; VAR links: Table);
+VAR i, first, done: INTEGER;
+BEGIN
+  links.used := 0;
+  p.now.start := Nothing; p.now.first := Nothing; p.now.state := Nothing;   (* The node that is open, its first child, and the last one that was met. *)
+  i := p.nodes - 1;
+  WHILE (i >= 0) & (p.status = Ok) DO
+    Put4(links, p.now.start); Put4(links, p.now.state); p.now.state := i;
+    first := Read4(tree, NodeSize * i + 9);
+    IF first # Nothing THEN Open(p, ModuleRule, None); p.now.start := i; p.now.first := first; p.now.state := Nothing
+    ELSE
+      done := i;
+      WHILE p.now.first = done DO
+        done := p.now.start; Drop(p)
+      END
+    END;
+    DEC(i)
+  END;
+  Flush(links)
+END Link;
+
+(* Two texts of one size with the same number are the same, but for one chance in some million millions. *)
+PROCEDURE PrintOf(text: BYTES): INTEGER;
+VAR print, i, whole: INTEGER;
+BEGIN
+  print := 0; whole := LEN(text) DIV 4 * 4; i := 0;
+  WHILE i < whole DO print := (print * 1000003 + Read4(text, i)) MOD PrintPrime; INC(i, 4) END;
+  WHILE i < LEN(text) DO print := (print * 1000003 + text[i]) MOD PrintPrime; INC(i) END
+RETURN print
+END PrintOf;
+
+(** The limits of Parse: MaxBytes, any depth, and Version12. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.bytes := MaxBytes; limits.depth := 7FFFFFFFFFFFFFFFH; limits.version := Version12   (* LIMITS.md#any-depth *)
+END Defaults;
+
+(** The same as Parse, with limits of your own. limits.version is Version12 or Version13, and with another number this traps. What a
+   newer language than Newest has, is a mistake here until a release of this library knows it. *)
+PROCEDURE ParseWithin*(text: BYTES; limits: Limits; VAR file: File): INTEGER;
+VAR p: Parser; f: File; links: Table; status: INTEGER; s: Stack;
+BEGIN
+  ASSERT((limits.version = Version12) OR (limits.version = Version13)); status := Ok;
+  IF (LEN(text) > limits.bytes) OR (LEN(text) > MaxBytes) THEN status := TooLarge
+  ELSE
+    NEW(p.stack); IF p.stack = NIL THEN status := NoSpace END
+  END;
+  IF status = Ok THEN
+    T.Open(p.scanner, text); p.version := limits.version; p.maxDepth := limits.depth;
+    p.index := Nothing; p.last := Nothing; p.silent := -1; p.now.first := Nothing; p.now.resume := T.Semicolon;
+    Advance(p, text); p.last := Nothing; p.taken := 0;
+    Open(p, ModuleRule, Module); p.now.resume := T.Semicolon;
+    WHILE (p.status = Ok) & (p.depth > 0) DO StepOn(p, text) END;
+    status := p.status
+  END;
+  IF status = Ok THEN
+    IF p.nodes = 0 THEN AddNode(p, Module, 0, 0, Nothing, TRUE) END;
+    Flush(p.tokens); Flush(p.tree); Flush(p.places); Flush(p.mistakes); p.maxDepth := 7FFFFFFFFFFFFFFFH;   (* LIMITS.md#any-depth *)
+    Link(p, p.tree.data, links); status := p.status
+  END;
+  IF status = Ok THEN
+    f.text := text; f.size := LEN(text); f.print := PrintOf(text); f.limits := limits;
+    f.tokens := p.count; f.nodes := p.nodes; f.mistakes := p.mistakeCount; f.places := p.placeCount;
+    f.nodesAt := LEN(p.tokens.data); f.linksAt := f.nodesAt + LEN(p.tree.data); f.placesAt := f.linksAt + LEN(links.data);
+    f.mistakesAt := f.placesAt + LEN(p.places.data);
+    f.tables := Take(p.tokens.data); f.tables := f.tables + p.tree.data; f.tables := f.tables + links.data;
+    f.tables := f.tables + p.places.data; f.tables := f.tables + p.mistakes.data;
+    file := f; IF f.mistakes > 0 THEN status := Syntax END
+  END;
+  FREE(p.spare); WHILE p.stack # NIL DO s := p.stack; p.stack := s.below; FREE(s) END
+RETURN status
+END ParseWithin;
+
+(** Read a text in the language of Oberon 1.2. With Ok and Syntax the file is there. With another result it is as it was. *)
+PROCEDURE Parse*(text: BYTES; VAR file: File): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(text, limits, file)
+END Parse;
+
+END Source.
