@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- The README now adds `@oberon/stdlib` too, which its programs need. The library itself has not changed.
+
 ## 1.0.0
 
 - Add `Source`: a module as a tree, with comments that belong to nodes, and every mistake in the grammar at the place where the compiler finds it.

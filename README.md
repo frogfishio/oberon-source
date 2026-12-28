@@ -7,7 +7,8 @@ Reads Oberon-07z source, answers questions about it, and changes it safely. It i
 ```sh
 oberon new demo
 cd demo
-gritpack add @oberon/source 1.0.0
+gritpack add @oberon/source 1.0.1
+gritpack add @oberon/stdlib 1.0.0
 ```
 
 The commands here use a Unix shell. Gritpack shows you the [Oberon](https://oberonlang.org) compiler licence and asks you to accept it.
